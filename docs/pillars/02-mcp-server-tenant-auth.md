@@ -45,6 +45,7 @@ Locked design for the multi-tenant MCP service that fronts ibuki. Sourced from t
 - `Tenant(github_org [unique], display_name, status, created_at)`
 - `Project(tenant [FK], name, github_repo_url, versioning_scheme, created_at)` — unique `(tenant, name)`; see [Project model](#project-model)
 - `TenantMembership(user [FK to AUTH_USER_MODEL], tenant [FK], role, created_at)`
+- `ApiToken(tenant [FK], token_hash [unique], is_active, created_at, revoked_at, principal_kind)`: the shipped token model. The `Token` below was never built. `principal_kind` (`agent` | `human`, default `agent`) tells an agent from a human for [pillar 7](07-task-orchestration.md#leases) leases and `done`. It is set in Django admin or by `issue_token --principal-kind`
 
 `auth_tokens/models.py`
 
@@ -54,7 +55,7 @@ Pillar 1 spec model (`specs/`), pillar 3 proposal model (`proposals/`), and pill
 
 ### Project model
 
-A project is one product or repository within a tenant (README → Architecture, "Hierarchy"). Specs, proposals and releases belong to a project, and tasks (pillar 7) will too. `tenants/models.py`:
+A project is one product or repository within a tenant (README → Architecture, "Hierarchy"). Specs, proposals and releases belong to a project, and tasks ([pillar 7](07-task-orchestration.md)) will too. `tenants/models.py`:
 
 ```python
 class Project(models.Model):
@@ -79,6 +80,7 @@ class Project(models.Model):
 | `Spec` | `unique_tenant_spec_name (tenant, name)` | `unique_project_spec_name (tenant, project, name)` |
 | `Proposal` `feature_id` claim (rule engine; no DB constraint) | tenant | `(tenant, project)`. `duplicate_feature_id`, the supersedes walk (both CTE terms add `project_id`) and scope-overlap conflicts all filter on project. Scope entries are repo-relative paths, so an overlap only means something within one repo |
 | `Release` (pillar 4) | `(tenant, version)` | `(project, version)` |
+| `Task` ([pillar 7](07-task-orchestration.md#data-model)) | — | `(project, number)`. `number` is the per-project display handle, `<project>#<number>` |
 | `ProposalResponse` idempotency | `(tenant, client_request_id)` | unchanged: the key identifies a request, not data |
 | `requirements[].id` | — | resolved within the project. Several specs in one project may cite the same requirement; that is the traceability chain, so there is no DB constraint. The schema's within-payload `uniqueItems` stays the only uniqueness check |
 
@@ -98,8 +100,12 @@ Tenant stays token-derived, and no tool accepts a `tenant` argument. A v1 token 
 | `ibuki.get_spec` | by `spec_id`: the row. By `name`: requires `project` |
 | `ibuki.list_escalated`, `ibuki.check`, `ibuki.cut_release`, `ibuki.list_releases` | required `project` argument |
 | `ibuki.list_projects` (new, read-only) | none. Lists the tenant's projects so an agent can discover their names |
+| `ibuki.create_task`, `ibuki.list_tasks` ([pillar 7](07-task-orchestration.md#mcp-tool-contracts)) | required `project` argument |
+| `ibuki.get_task` (pillar 7) | by `task_id`: the row. By `number`: requires `project` |
+| `ibuki.claim_task`, `ibuki.renew_lease`, `ibuki.release_task`, `ibuki.transition_task`, `ibuki.comment_task`, `ibuki.update_task`, `ibuki.retarget_task` (pillar 7) | the `task_id` row |
+| `ibuki.task_coverage` (pillar 7) | the `spec_id` row |
 
-Every lookup is `Project.objects.get(tenant=current_tenant(), name=…)`, with the name case-folded. An unknown name and another tenant's project are the same miss: both return `project_not_found` (`PROJECT_NOT_FOUND` in the SCREAMING-valued `ReleaseErrorCode` and `CheckErrorCode`), so the response never confirms that a project exists.
+Every lookup is `Project.objects.get(tenant=current_tenant(), name=…)`, with the name case-folded. An unknown name and another tenant's project are the same miss: both return `project_not_found` (`PROJECT_NOT_FOUND` in the SCREAMING-valued `ReleaseErrorCode`, `CheckErrorCode` and `TaskErrorCode`), so the response never confirms that a project exists.
 
 `proposal.project` is the one payload field the server resolves; the payload's `tenant` field stays data being validated, never an input. `ibuki.submit` resolves the project before it writes anything, so a payload whose `project` does not resolve gets `project_not_found` and creates no row. A `respond(counter)` payload must name the proposal's own project. One that names another is refused with `project_mismatch` and the proposal stays where it was, so a stored payload always names its row's project.
 
@@ -108,7 +114,7 @@ Every lookup is `Project.objects.get(tenant=current_tenant(), name=…)`, with t
 1. Django middleware `tenants.middleware.TenantContextMiddleware` parses `Authorization: Bearer …`, looks up `Token` by `sha256(pepper || token)` (single indexed ORM call), validates `revoked_at` / `expires_at`, binds `request.tenant`, `request.user`, `request.token_role` and `structlog.contextvars`.
 2. Every tenant-scoped model uses a `TenantScopedManager` whose default queryset is filtered by `request.tenant`. Bypass requires explicit `Model.objects.unscoped()` (admin-only).
 3. MCP tools read `tenants.utils.current_tenant()` (contextvar) — **no MCP tool accepts a tenant parameter**. A project lookup runs inside that tenant filter ([Project selection](#project-selection)), so another tenant's project is not found rather than refused.
-4. Defence in depth: `Spec.save()` and `Proposal.save()` raise `CrossTenantError` if `self.project.tenant_id != self.tenant_id`. The guard compares the row with itself, so it also holds in Django admin, where no request tenant is bound.
+4. Defence in depth: `Spec.save()`, `Proposal.save()` and `Task.save()` ([pillar 7](07-task-orchestration.md#data-model)) raise `CrossTenantError` if `self.project.tenant_id != self.tenant_id`. The guard compares the row with itself, so it also holds in Django admin, where no request tenant is bound.
 
 ## Token lifecycle
 
