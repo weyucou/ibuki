@@ -112,7 +112,7 @@ Every lookup is `Project.objects.get(tenant=current_tenant(), name=…)`, with t
 ## Tenant isolation chokepoint
 
 1. Django middleware `tenants.middleware.TenantContextMiddleware` parses `Authorization: Bearer …`, looks up `Token` by `sha256(pepper || token)` (single indexed ORM call), validates `revoked_at` / `expires_at`, binds `request.tenant`, `request.user`, `request.token_role` and `structlog.contextvars`.
-2. Every tenant-scoped model uses a `TenantScopedManager` whose default queryset is filtered by `request.tenant`. Bypass requires explicit `Model.objects.unscoped()` (admin-only).
+2. Each query scopes itself to `current_tenant()` explicitly. A lookup by name and a list filter on the tenant; a lookup by id compares the row's tenant and refuses a mismatch, logging it. The planned `TenantScopedManager`, a default queryset filtered by `request.tenant` with an admin-only `unscoped()` bypass, was never built: `ibuki-backend@main` (`f777794`) has none, and [pillar 7](07-task-orchestration.md#what-grounding-changed) follows the explicit pattern.
 3. MCP tools read `tenants.utils.current_tenant()` (contextvar) — **no MCP tool accepts a tenant parameter**. A project lookup runs inside that tenant filter ([Project selection](#project-selection)), so another tenant's project is not found rather than refused.
 4. Defence in depth: `Spec.save()`, `Proposal.save()` and `Task.save()` ([pillar 7](07-task-orchestration.md#data-model)) raise `CrossTenantError` if `self.project.tenant_id != self.tenant_id`. The guard compares the row with itself, so it also holds in Django admin, where no request tenant is bound.
 

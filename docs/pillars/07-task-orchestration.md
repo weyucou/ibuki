@@ -2,7 +2,7 @@
 
 Locked design for ibuki-native tasks: issue-like work items that belong to a project and cite the locked spec version and `requirements[]` they implement. Humans and agents create, claim, transition and comment on tasks over MCP. A claim is a lease. Every change is a pillar 8 event, and the `Task` row is a projection of those events.
 
-Sourced from [issue #25](https://github.com/weyucou/ibuki/issues/25), its working answers, and the research entries [`agent-task-tracker-design.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/agent-task-tracker-design.md) ([research-playbook#92](https://github.com/weyucou/research-playbook/issues/92)) and [`requirements-spec-traceability-for-agents.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/requirements-spec-traceability-for-agents.md). Grounded against `weyucou/ibuki-backend@main` (`ca48e0d`), the open `Project` PR [ibuki-backend#55](https://github.com/weyucou/ibuki-backend/pull/55), `mcp` 1.27.1, [`kicore/flow_metrics.py`](https://github.com/weyucou/ellen-core/blob/main/kicore/flow_metrics.py), sops [`procedures/issue-lifecycle.md`](https://github.com/weyucou/sops/blob/main/procedures/issue-lifecycle.md), and the live `weyucou/task-management` repo on 2026-12-05.
+Sourced from [issue #25](https://github.com/weyucou/ibuki/issues/25), its working answers, and the research entries [`agent-task-tracker-design.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/agent-task-tracker-design.md) ([research-playbook#92](https://github.com/weyucou/research-playbook/issues/92)) and [`requirements-spec-traceability-for-agents.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/requirements-spec-traceability-for-agents.md). Grounded against `weyucou/ibuki-backend@main` (`ca48e0d`), the `Project` PR [ibuki-backend#55](https://github.com/weyucou/ibuki-backend/pull/55) (merged 2026-12-07 as `f777794`), `mcp` 1.27.1, `asgiref` 3.11.1, [`kicore/flow_metrics.py`](https://github.com/weyucou/ellen-core/blob/main/kicore/flow_metrics.py), sops [`procedures/issue-lifecycle.md`](https://github.com/weyucou/sops/blob/main/procedures/issue-lifecycle.md), and the live `weyucou/task-management` repo on 2026-12-05.
 
 ## Status
 
@@ -33,7 +33,7 @@ Working answers ([#25](https://github.com/weyucou/ibuki/issues/25)):
 3. **Requirements are `{source, id}` pairs** ([`docs/schema.md`](../schema.md#field-reference)), not bare ids. A task cites a subset of the `requirements[]` in its locked `SpecVersion.content`.
 4. **Events are per-domain tables today.** `ProposalEvent` is append-only at the application layer only, and #26 has no doc yet. This doc names the task event types and payloads inside a provisional envelope.
 5. **The backend has no GitHub API client.** `conformance/code_loader.py` runs `git clone`. The D2 merged-PR check and the import add the first client.
-6. **No `TenantScopedManager` exists**, on `main` or in #51's PR. Isolation follows the shipped pattern: every query filters on `tenant=current_tenant()`, and `save()` calls #51's `assert_project_in_tenant`.
+6. **No `TenantScopedManager` exists**, on `main` before or after #51's PR merged (`f777794`). Isolation follows the shipped pattern: every query filters on `tenant=current_tenant()`, and `save()` calls #51's `assert_project_in_tenant`.
 7. **GitHub history breaks the state machine.** `task-management#3` went `backlog → in-progress`; `#66`–`#68` went `planned → in-review`. kicore starts lead time at the first board status change: `#64` was created 2026-06-16 and first got a status on 2026-07-29. The import therefore replays column history as it happened, with GitHub's times.
 
 Changes from the issue's implementation plan (2026-12-05):
@@ -64,7 +64,7 @@ Changes from the issue's implementation plan (2026-12-05):
 | Numbering | `TaskCounter(project, last_number)`, locked inside the create transaction | A `Project` field would contend with pillar 4's `select_for_update(nowait=True)` on the project row and fail cuts with `CONCURRENT_CUT` |
 | Idempotency | Every write tool except `renew_lease` takes `idempotency_key`, unique per tenant and stored on its event | MCP re-issues a lost call under a new request id, so only an argument detects a duplicate |
 | Error transport | A refusal is a result with `isError: true`, and `{"error": {code, message}}` in `structuredContent` | MCP tool-execution errors are results a model can act on. `error` is the key the shipped tools use |
-| Tool sync/async | ORM-touching tools are `async`; the transactional service runs under `sync_to_async(..., thread_sensitive=True)`. The D2 GitHub call runs before it, off that thread | FastMCP runs sync tools in the event loop (`SynchronousOnlyOperation`). `thread_sensitive=True` shares one thread, so a network call inside it stalls every ORM call |
+| Tool sync/async | ORM-touching tools are `async`; the transactional service runs under `sync_to_async(..., thread_sensitive=True)`. The D2 GitHub call runs before it, off that thread | FastMCP runs sync tools in the event loop (`SynchronousOnlyOperation`). The `/mcp` mount bypasses Django's `ASGIHandler`, so no MCP request opens a `ThreadSensitiveContext`: every `thread_sensitive=True` call in the process shares one thread, and a network call inside it stalls every MCP request's ORM calls |
 | Admin | Read-only for every `tasks` model | An admin edit changes a row without an event: drift |
 | Wire contract | pydantic models in `tasks/schemas.py`; `TaskErrorCode` is a `StrEnum` with SCREAMING values | Matches `ReleaseErrorCode` and `CheckErrorCode` |
 
@@ -132,7 +132,7 @@ class TaskCounter(models.Model):      # per-project number allocator
 
 States: `backlog`, `planned`, `in-progress`, `in-review`, `in-client-review` (the SOP's optional column, D3), `done`. `done` means completed or no longer requiring action, as in the SOP; `resolution` says which.
 
-Lease column: *holder* = the caller passes the `lease_epoch` of the live lease it holds. *free* = an agent is refused while another principal holds a live lease; a human is not. — = not checked.
+Lease column: *holder* = the caller passes the `lease_epoch` of the live lease it holds. *free* = refused with `LEASE_HELD` while another principal holds a live lease, for a human as for an agent.
 
 | From → To | Actor | Lease | Notes |
 |---|---|---|---|
@@ -143,15 +143,15 @@ Lease column: *holder* = the caller passes the `lease_epoch` of the live lease i
 | `in-progress` → `planned` | any | holder, or free | SOP "return": give the task up |
 | `in-review` → `in-progress` | any | holder | rework: claim first |
 | `in-review` → `planned` | any | free | SOP "reject" |
-| `in-review` → `in-client-review` | human | — | D3 |
-| `in-client-review` → `planned` | human | — | SOP client reject |
-| `in-review`, `in-client-review` → `done` (`completed`) | human | — | |
+| `in-review` → `in-client-review` | human | free | D3 |
+| `in-client-review` → `planned` | human | free | SOP client reject |
+| `in-review`, `in-client-review` → `done` (`completed`) | human | free | |
 | `in-review` → `done` (`completed`) | agent | free | needs a verified merged `pr_url` (D2) |
-| any open state → `done` (`not_planned` \| `duplicate`) | human | — | `duplicate` needs `duplicate_of` |
-| `done` → `backlog` | human | — | reopen; clears `resolution` and `duplicate_of` |
+| any open state → `done` (`not_planned` \| `duplicate`) | human | free | `duplicate` needs `duplicate_of` |
+| `done` → `backlog` | human | free | reopen; clears `resolution` and `duplicate_of` |
 
 - Every transition is compare-and-set on `from`. A task no longer in `from` returns `STATE_CONFLICT` with its current state.
-- Entering `in-progress` keeps the lease. Every other transition ends it in the same transaction, with no separate event.
+- Entering `in-progress` keeps the lease. Every other transition ends it in the same transaction, with no separate event. The lease it ends is the caller's own or an expired one: another principal's live lease refuses the transition, and a human [breaks it](#leases) first.
 - `resolution` is required with `to=done` (`RESOLUTION_REQUIRED`) and refused otherwise. `duplicate` also needs `duplicate_of`: another task in the same project. `pr_url` is accepted on `→ in-review` only.
 - An edge missing from the table returns `INVALID_TRANSITION`. An agent on a human edge gets `HUMAN_REQUIRED`.
 - On a `done` task only comments, `update_task` and the human reopen apply. `claim_task` and `retarget_task` return `TASK_DONE`.
@@ -166,7 +166,7 @@ Answer 2, with the research entry's fencing model.
 - **Claim.** `claim_task` takes a free lease: `epoch += 1`, `holder = token:<pk>`, and `expires_at = Now() + 30 min` for an agent or `null` for a human, who sends no heartbeats. It records `task_claimed`. A claim does not change state. A live lease held by another principal returns `LEASE_HELD` with `holder` and `expires_at`. A repeat claim by the live holder returns the same epoch with a renewed `expires_at`, writing no event.
 - **Renewal (heartbeat).** `renew_lease`, and every write that carries the live lease's `lease_epoch`, set `expires_at = Now() + 30 min`. Renewals write no event. Renew every 10 minutes (TTL / 3) to survive one lost heartbeat. A human's lease has nothing to renew.
 - **Fencing.** A write that carries `lease_epoch` applies only when the caller holds the live lease at that epoch; otherwise `LEASE_LOST`, and the caller stops work. *holder* edges require `lease_epoch`. The epoch never resets, so a holder from an earlier claim cannot write after a release and a new claim. `release_task` by a human is the one exception, below.
-- **Another principal's lease.** While another principal holds a live lease, an agent's *free* transition, `update_task` and `retarget_task` return `LEASE_HELD`. A human's writes are not refused for it, except on a *holder* edge, which needs the human to take the lease over first. Comments are never refused for a lease.
+- **Another principal's lease.** While another principal holds a live lease, every transition returns `LEASE_HELD`, a human's included: a *free* edge would end that lease silently, and a *holder* edge needs the caller's own. An agent's `update_task` and `retarget_task` are refused the same way. A human ends the lease explicitly first: `release_task` records `lease_broken`, and the transition then applies, after a `claim_task` on a *holder* edge. A human's `update_task` and `retarget_task` leave the lease in place, so they are not refused. Comments are never refused for a lease.
 - **Expiry and takeover.** Expiry writes no event: it is derived from time. The next `claim_task` takes the task over, and its `task_claimed` names the `previous_holder`.
 - **Release and break.** `release_task(lease_epoch)` ends the live lease at that epoch. By its holder it records `task_released`. By a human who does not hold it, it records `lease_broken`: before expiry only a human breaks a lease, and passing the epoch `get_task` showed breaks exactly the lease the human inspected. By an agent that does not hold it: `LEASE_HELD`. An epoch that is not the live lease's: `LEASE_LOST`. The state stays either way, and another principal may claim and continue. To give a task back instead, transition `in-progress → planned`.
 - **Atomic claim.** Every write opens `transaction.atomic()`, locks the task row with `select_for_update()`, then checks state and lease, appends the event and updates the projection. Two racing claims serialise on that lock: the second sees a live lease and gets `LEASE_HELD`. A fenced write and a takeover serialise the same way, which closes the zombie-write race the research reproduced. `UNIQUE(stream, stream_version)` is the backstop.
@@ -229,7 +229,7 @@ class SpecVersionRef(BaseModel): spec_id: int; version: PositiveInt
 class Requirement(BaseModel):    source: Literal["mther", "github", "manual"]; id: str  # 1–200 chars, as docs/schema.md
 class Lease(BaseModel):          holder: str; epoch: PositiveInt; expires_at: datetime | None  # None: a human's lease
 class Comment(BaseModel):        event_id: UUID; actor: str; body: str; occurred_at: datetime
-class AllowedTransition(BaseModel): to: TaskState; needs: list[Literal["lease", "merged_pr"]]
+class AllowedTransition(BaseModel): to: TaskState; needs: list[Literal["free_lease", "lease", "merged_pr"]]
 
 class TaskSummary(BaseModel):
     task_id: UUID; project: str; number: int; kind: TaskKind; title: str
@@ -245,7 +245,7 @@ class TaskDetail(TaskSummary):
     allowed_transitions: list[AllowedTransition]
 ```
 
-Limits: `title` 1–256 characters; `body` and `comment` ≤ 65,536 (GitHub's limits, so an import fits); ≤ 100 `labels` of ≤ 50 characters; ≤ 100 `requirements`, the schema's cap; `idempotency_key` 16–255 characters.
+Limits: `title` 1–256 characters; `body` and `comment` ≤ 65,536 (GitHub's limits, so an import fits); ≤ 100 `labels` of ≤ 50 characters; ≤ 100 `requirements`, the schema's cap; `idempotency_key` 16–255 characters, not starting with `import:`. The [GitHub import](#github-import) reserves that prefix, so no MCP write can take an import's key.
 
 The tenant comes from the token, and no tool takes `tenant`. A tool that addresses a task by `task_id` takes no `project` ([pillar 2 → Project selection](02-mcp-server-tenant-auth.md#project-selection)).
 
@@ -273,7 +273,7 @@ The tenant comes from the token, and no tool takes `tenant`. A tool that address
 - `flag`: `requirement_removed` or `spec_superseded`.
 - Results run in `number` order; `cursor` is opaque, and `next_cursor` is null on the last page.
 
-`get_task.allowed_transitions` lists the edges the caller's principal kind may take from the current state; `needs` names what is still missing (`lease`: claim first; `merged_pr`: an agent's `done`). An agent reads what it may do instead of probing `transition_task`.
+`get_task.allowed_transitions` lists the edges the caller's principal kind may take from the current state; `needs` names what is still missing (`free_lease`: another principal holds a live lease, so wait for its expiry or, as a human, break it; `lease`: claim first; `merged_pr`: an agent's `done`). An agent reads what it may do instead of probing `transition_task`.
 
 **Idempotency.** A repeated key with the same fingerprint returns the stored result, rebuilt from its event, with `replayed: true`. The same key with other arguments returns `IDEMPOTENCY_KEY_REUSED`. A refused call writes no event and leaves its key free for the corrected retry, as `ibuki.respond` does. A concurrent duplicate fails `UNIQUE(tenant, idempotency_key)`, rolls back, and is answered from the winner's event. `transition_task`'s `from` makes a retry safe even without the key.
 
@@ -283,9 +283,9 @@ The tenant comes from the token, and no tool takes `tenant`. A tool that address
 |---|---|
 | `PROJECT_NOT_FOUND` | `project` names no project in the caller's tenant |
 | `TASK_NOT_FOUND` | no task at that address in the caller's tenant |
-| `INVALID_ARGUMENTS` | neither or both `get_task` address forms; `resolution` or `pr_url` on the wrong move; an `update_task` that changes nothing |
-| `SPEC_VERSION_NOT_FOUND` | the version does not exist in the task's project |
-| `SPEC_VERSION_NOT_LOCKED` | the version exists but is not locked |
+| `INVALID_ARGUMENTS` | neither or both `get_task` address forms; `resolution` or `pr_url` on the wrong move; an `update_task` that changes nothing; a value outside the limits above, such as an `idempotency_key` starting with `import:` |
+| `SPEC_VERSION_NOT_FOUND` | the spec or the version does not exist in the caller's tenant. On `create_task` and `retarget_task`, also a version of a spec in another project |
+| `SPEC_VERSION_NOT_LOCKED` | the version exists but is not locked. On `task_coverage` without `version`, the spec has no locked version |
 | `UNKNOWN_REQUIREMENT` | a cited `{source, id}` is absent from the version's `requirements[]` |
 | `REQUIREMENTS_REQUIRED` | a `task` without a `spec_version` and ≥1 requirement |
 | `INVALID_RELATION` | self-block, `parent` cycle, a target in another project, a bad `duplicate_of` |
@@ -299,9 +299,9 @@ The tenant comes from the token, and no tool takes `tenant`. A tool that address
 | `TASK_DONE` | `claim_task` or `retarget_task` on a `done` task |
 | `IDEMPOTENCY_KEY_REUSED` | the key was used with other arguments |
 
-Another tenant's `task_id` returns `TASK_NOT_FOUND` and logs `tool.tenant_mismatch`, as `get_spec` does. An unknown project and another tenant's project are the same `PROJECT_NOT_FOUND`, so no response confirms that a row exists.
+Another tenant's `task_id` returns `TASK_NOT_FOUND`, and another tenant's `spec_id` returns `SPEC_VERSION_NOT_FOUND`; both log `tool.tenant_mismatch`, as `get_spec` does. An unknown project and another tenant's project are the same `PROJECT_NOT_FOUND`, so no response confirms that a row exists.
 
-**Transport.** Every task tool returns a `CallToolResult`. A success carries its result in `structuredContent` and as JSON text. A refusal sets `isError: true` and carries `{"error": {"code", "message", …details}}` the same two ways. `mcp` 1.27.1 refuses `CallToolResult` inside a `Union` return annotation and validates `structuredContent` against any declared output model, refusals included. The tools therefore annotate `-> CallToolResult` and build every result through one helper.
+**Transport.** Every task tool returns a `CallToolResult`. A success carries its result in `structuredContent` and as JSON text. A refusal sets `isError: true` and carries `{"error": {"code", "message", …details}}` the same two ways. `mcp` 1.27.1 refuses `CallToolResult` inside a `Union` return annotation and validates `structuredContent` against any declared output model, refusals included. The tools therefore annotate `-> CallToolResult` and build every result through one helper. Argument errors keep their code the same way: the handler checks the limits against `schemas.py`, and the tool signature does not type them. FastMCP refuses a failed signature constraint before the handler runs, as text with no `structuredContent` and so no code. The shipped `get_spec` types `role` as `str` for this reason.
 
 Descriptions say "work item": MCP's own "tasks" are handles for long-running requests. Annotations: `get_task`, `list_tasks` and `task_coverage` are `readOnlyHint: true`. Every write is `destructiveHint: false`, because the log only grows, and `idempotentHint: true`, except `renew_lease` (`false`: each call moves the expiry).
 
@@ -338,6 +338,7 @@ The task keeps *v*. Nothing closes or re-points it. `retarget_task` moves it to 
   - `uncovered`: no counted task.
 - **Covered** means any status except `uncovered`. **Done** means status `done`.
 - `unlinked` lists the project's open tasks that cite no spec version: chores, and imported tasks until someone retargets them (D1).
+- An unknown `spec_id` or `version`, another tenant's included, is `SPEC_VERSION_NOT_FOUND`. An unlocked `version` is `SPEC_VERSION_NOT_LOCKED`, and so is an omitted `version` on a spec with no locked version.
 - Release gating on coverage stays a reference to [#10](https://github.com/weyucou/ibuki/issues/10), out of v1.
 
 ## GitHub import
@@ -370,7 +371,7 @@ manage.py import_github_issues --tenant weyucou --project task-management \
 - Every imported task is `kind=task`, `origin=github_import`, with no `spec_version` (D1). `task_imported`, written by `system:import_github_issues`, closes the issue's imported history.
 - Stop labels (`ellen:manual-only`, `blocked`, `needs:decision`) stay as data. ibuki does not enforce them in v1; an agent's preflight reads them as it reads GitHub labels today.
 - An issue's events are sorted by `occurred_at` and appended in that order, in one transaction per issue. Relations follow in a second pass, once every issue in the run has a task: one `task_updated` per task that gains a `parent` or `blocks`.
-- **Idempotency.** Each imported event's key is `import:github:<node_id>` of its GitHub source: the issue for `task_created`, the status-change item, the comment. `task_imported` takes `import:github:<issue node_id>:imported`, and the relations `task_updated` takes `import:github:<issue node_id>:relations`. `TaskExternalRef(tenant, "github", <issue node_id>)` maps the issue to its task. A re-run creates nothing twice: for an imported issue it appends only comments it has not seen. An existing key is skipped whatever its fingerprint, so an edited GitHub comment is not re-imported. A re-run never mirrors later GitHub changes to title, labels or column: ibuki is the system of record once a task exists.
+- **Idempotency.** Each imported event's key is `import:github:<node_id>` of its GitHub source: the issue for `task_created`, the status-change item, the comment. `task_imported` takes `import:github:<issue node_id>:imported`, and the relations `task_updated` takes `import:github:<issue node_id>:relations`. `TaskExternalRef(tenant, "github", <issue node_id>)` maps the issue to its task. A re-run creates nothing twice: for an imported issue it appends only comments it has not seen. An existing key is skipped whatever its fingerprint, so an edited GitHub comment is not re-imported. MCP refuses the `import:` prefix ([limits](#mcp-tool-contracts)), so only the import writes these keys. A re-run never mirrors later GitHub changes to title, labels or column: ibuki is the system of record once a task exists.
 - **Report.** One entry per issue: task number, events written, dropped labels, unmapped fields. Printed to stdout; `--dry-run` prints the same report. Number collisions abort the run.
 - **Token.** The import and D2 share one read-only GitHub token (issues, pull requests, organisation projects). It is read at call time from `GITHUB_TOKEN`, else from Secrets Manager `IBUKI_GITHUB_TOKEN_SECRET_ID` (default `ibuki/github_token`): the pattern of the shipped Anthropic key.
 
@@ -403,16 +404,22 @@ Cutover:
 
 ## Logging contract
 
-Every action emits one INFO log per the [Logging Standard](https://github.com/weyucou/sops/blob/main/standards/logging.md), on top of `tool.invoked`. Identifiers only: never a title, body, comment or label text.
+Every MCP write except `renew_lease` emits one INFO record when it succeeds, a replay included, per the [Logging Standard](https://github.com/weyucou/sops/blob/main/standards/logging.md) and on top of `tool.invoked`. The import emits one `task.imported` per issue instead of a record per event. Records carry identifiers, counts and field names only: never a title, body, comment or label text.
 
-| Event | Required extra fields |
-|---|---|
-| `task.created` | `task_id`, `project_id`, `number`, `kind`, `origin`, `replayed` |
-| `task.claimed` | `task_id`, `epoch`, `takeover`, `replayed` |
-| `task.lease_refused` | `task_id`, `reason` (`held` \| `lost`) |
-| `task.lease_broken` | `task_id`, `epoch`, `previous_holder` |
-| `task.transitioned` | `task_id`, `from`, `to`, `resolution`, `actor_kind`, `pr_verified`, `replayed` |
-| `task.imported` | `task_id`, `repo`, `issue_number`, `events_written`, `dropped_label_count` |
+| Event | Emitted by | Required extra fields |
+|---|---|---|
+| `task.created` | `create_task` | `task_id`, `project_id`, `number`, `kind`, `origin`, `replayed` |
+| `task.updated` | `update_task` | `task_id`, `fields` (the names of the changed fields), `replayed` |
+| `task.retargeted` | `retarget_task` | `task_id`, `from_spec_version`, `spec_version`, `requirement_count`, `replayed` |
+| `task.claimed` | `claim_task` | `task_id`, `epoch`, `takeover`, `replayed` |
+| `task.released` | `release_task` by the holder | `task_id`, `epoch`, `replayed` |
+| `task.lease_broken` | `release_task` by a human | `task_id`, `epoch`, `previous_holder`, `replayed` |
+| `task.transitioned` | `transition_task` | `task_id`, `from`, `to`, `resolution`, `actor_kind`, `pr_verified`, `replayed` |
+| `task.commented` | `comment_task` | `task_id`, `replayed` |
+| `task.lease_refused` | any write refused with `LEASE_HELD` or `LEASE_LOST`, `renew_lease` included | `task_id`, `reason` (`held` \| `lost`) |
+| `task.imported` | the import, once per issue | `task_id`, `repo`, `issue_number`, `events_written`, `dropped_label_count` |
+
+`renew_lease` emits `tool.invoked` only, on purpose: a record per heartbeat, one every 10 minutes for each held task, adds volume and no information. A refused renewal still emits `task.lease_refused`, and that is the signal that matters: the holder has lost its claim. Reads (`get_task`, `list_tasks`, `task_coverage`) emit `tool.invoked` only.
 
 `holder` and `previous_holder` carry `token:<pk>`, so no token material reaches a log record.
 
@@ -468,28 +475,38 @@ Until F lands, an agent's `→ done` returns `PR_NOT_MERGED`, and a human closes
 | Cross-tenant project refused on save | `test_models.py::test_save_rejects_other_tenants_project` |
 | A `task` needs a locked version and ≥1 requirement | `test_service.py::test_create_task_requires_requirements`, `::test_create_task_rejects_unlocked_version`, `::test_create_task_rejects_unknown_requirement` |
 | A `chore` may be unlinked | `test_service.py::test_create_chore_without_spec_version` |
+| `update_task` and `retarget_task` | `test_service.py::test_update_task_writes_changed_fields_only`, `::test_update_task_edits_blocks`, `::test_retarget_task_validates_requirements` |
 | Transition table, every edge × principal kind | `test_states.py::test_transition_table` (parametrised) |
 | Backward moves | `test_service.py::test_rework_and_reject_edges` |
 | Compare-and-set on `from` | `test_service.py::test_stale_from_returns_state_conflict` |
 | An agent's `done` needs a merged PR | `test_service.py::test_agent_done_requires_verified_pr` |
 | Human-only edges | `test_service.py::test_agent_not_planned_returns_human_required` |
+| A `done` task refuses a claim and a retarget | `test_service.py::test_done_task_returns_task_done` (parametrised: `claim_task`, `retarget_task`) |
 | `in-review` ends the lease | `test_leases.py::test_in_review_ends_lease` |
 | Racing claims: one winner | `test_leases.py::test_concurrent_claims_one_wins` (two connections, `TransactionTestCase`) |
 | Expired-lease takeover | `test_leases.py::test_takeover_records_previous_holder` |
 | A stale epoch is fenced | `test_leases.py::test_stale_epoch_write_returns_lease_lost` (two connections, `TransactionTestCase`) |
 | A holder's write renews | `test_leases.py::test_holder_write_renews_lease` |
 | Only a human breaks a lease | `test_leases.py::test_human_release_breaks_lease`, `::test_agent_release_of_other_lease_refused` |
+| No transition ends another principal's live lease | `test_leases.py::test_transition_on_other_live_lease_refused` (parametrised: edge × principal kind), `::test_human_breaks_lease_then_transitions` |
+| `allowed_transitions` names what is missing | `test_states.py::test_allowed_transitions_needs` (parametrised: `free_lease`, `lease`, `merged_pr`) |
 | Idempotent replay; key reuse refused | `test_service.py::test_repeated_key_replays`, `::test_reused_key_with_other_arguments_refused` |
+| The `import:` key prefix is reserved | `test_schemas.py::test_import_key_prefix_refused` |
 | Row equals replay | `test_projection.py::test_row_equals_replay` (`hypothesis` stateful test over random command sequences) |
-| Spec-change flags | `test_coverage.py::test_requirement_removed_flag`, `::test_spec_superseded_flag` |
+| Spec-change flags | `test_coverage.py::test_requirement_removed_flag`, `::test_spec_superseded_flag`, `::test_retarget_clears_both_flags` |
 | Coverage counting and status | `test_coverage.py::test_status_precedence`, `::test_not_planned_never_counts`, `::test_earlier_version_carries_forward` |
+| `task_coverage` refusals | `test_tools.py::test_task_coverage_unknown_spec_not_found` (another tenant's `spec_id` included), `::test_task_coverage_without_locked_version` |
 | Tenant isolation | `test_tools.py::test_get_task_other_tenant_not_found`, `::test_list_tasks_excludes_other_tenant` |
 | Project isolation | `test_tools.py::test_list_tasks_excludes_other_project`, `test_service.py::test_relation_across_projects_refused` |
+| `list_tasks` filters and pagination | `test_tools.py::test_list_tasks_filters` (parametrised: `state[]`, `assignee=me`, `requirement`, `spec_version`, `claimable`, `flag`), `::test_list_tasks_cursor_pages` |
 | Import field mapping | `test_import_github.py::test_field_mapping` (recorded GraphQL fixture) |
+| Board column → state | `test_import_github.py::test_column_maps_to_state` (parametrised: the six columns, `in-client-review` included; an unknown column; an open issue in `done`) |
 | Import keeps history and kicore lead time | `test_import_github.py::test_history_bypasses_transition_table`, `::test_created_at_is_first_status_change` |
 | Import re-runs | `test_import_github.py::test_rerun_writes_nothing_twice`, `::test_rerun_appends_new_comments_only` |
+| A number collision aborts the import | `test_import_github.py::test_number_collision_aborts_before_any_write` |
 | State labels dropped and reported | `test_import_github.py::test_state_labels_dropped_and_reported` |
 | D2 verifier | `test_github.py::test_merged_pr_verified`, `::test_unmerged_pr_refused`, `::test_repo_not_allowed_refused` |
+| One record per write; `tool.invoked` only for `renew_lease` | `test_logging.py::test_one_record_per_write` (parametrised over the write tools), `::test_renew_lease_emits_tool_invoked_only` |
 | Logs carry identifiers only | `test_logging.py::test_task_logs_carry_no_text` |
 
 The concurrency tests need two real connections, so they are `TransactionTestCase`s on Postgres in CI. No test reaches GitHub: the client takes a stubbed transport.
