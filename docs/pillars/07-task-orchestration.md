@@ -91,7 +91,7 @@ class Task(models.Model):
     pr_url = URLField(blank=True)                                     # https://github.com/<owner>/<repo>/pull/<n>
     origin = CharField(max_length=16, choices=TaskOrigin.choices)     # native | github_import
     version = PositiveIntegerField()                                  # stream_version of the last event applied
-    created_at = DateTimeField()                                      # first event's occurred_at
+    created_at = DateTimeField()                                      # task_created.occurred_at
     updated_at = DateTimeField()                                      # last event's recorded_at
     # UniqueConstraint(project, number); Index(project, state); GinIndex(requirements)
 
@@ -165,8 +165,8 @@ Answer 2, with the research entry's fencing model.
 - **Live.** A lease is live while `holder` is set and `expires_at` is null or later than the database's `Now()`. Otherwise it is free.
 - **Claim.** `claim_task` takes a free lease: `epoch += 1`, `holder = token:<pk>`, and `expires_at = Now() + 30 min` for an agent or `null` for a human, who sends no heartbeats. It records `task_claimed`. A claim does not change state. A live lease held by another principal returns `LEASE_HELD` with `holder` and `expires_at`. A repeat claim by the live holder returns the same epoch with a renewed `expires_at`, writing no event.
 - **Renewal (heartbeat).** `renew_lease`, and every write that carries the live lease's `lease_epoch`, set `expires_at = Now() + 30 min`. Renewals write no event. Renew every 10 minutes (TTL / 3) to survive one lost heartbeat. A human's lease has nothing to renew.
-- **Fencing.** A write that carries `lease_epoch` applies only when the caller holds the live lease at that epoch; otherwise `LEASE_LOST`, and the caller stops work. *holder* edges require `lease_epoch`. The epoch never resets, so a holder from an earlier claim cannot write after a release and a new claim. `release_task` by a human is the one exception, below.
-- **Another principal's lease.** While another principal holds a live lease, every transition returns `LEASE_HELD`, a human's included: a *free* edge would end that lease silently, and a *holder* edge needs the caller's own. An agent's `update_task` and `retarget_task` are refused the same way. A human ends the lease explicitly first: `release_task` records `lease_broken`, and the transition then applies, after a `claim_task` on a *holder* edge. A human's `update_task` and `retarget_task` leave the lease in place, so they are not refused. Comments are never refused for a lease.
+- **Fencing.** A write that carries `lease_epoch` applies only when the caller holds the live lease at that epoch; otherwise `LEASE_LOST`, and the caller stops work. A stale epoch gets `LEASE_LOST` even under another principal's lease. *holder* edges require `lease_epoch`. A comment is fenced only when it carries one: `comment_task` with a stale `lease_epoch` returns `LEASE_LOST`, and without one no lease refuses it. The epoch never resets, so a holder from an earlier claim cannot write after a release and a new claim. `release_task` by a human is the one exception, below.
+- **Another principal's lease.** While another principal holds a live lease, every transition returns `LEASE_HELD`, a human's included: a *free* edge would end that lease silently, and a *holder* edge needs the caller's own. An agent's `update_task` and `retarget_task` are refused the same way. A human ends the lease explicitly first: `release_task` records `lease_broken`, and the transition then applies, after a `claim_task` on a *holder* edge. A human's `update_task` and `retarget_task` leave the lease in place, so they are not refused. Neither is a comment without `lease_epoch`.
 - **Expiry and takeover.** Expiry writes no event: it is derived from time. The next `claim_task` takes the task over, and its `task_claimed` names the `previous_holder`.
 - **Release and break.** `release_task(lease_epoch)` ends the live lease at that epoch. By its holder it records `task_released`. By a human who does not hold it, it records `lease_broken`: before expiry only a human breaks a lease, and passing the epoch `get_task` showed breaks exactly the lease the human inspected. By an agent that does not hold it: `LEASE_HELD`. An epoch that is not the live lease's: `LEASE_LOST`. The state stays either way, and another principal may claim and continue. To give a task back instead, transition `in-progress → planned`.
 - **Atomic claim.** Every write opens `transaction.atomic()`, locks the task row with `select_for_update()`, then checks state and lease, appends the event and updates the projection. Two racing claims serialise on that lock: the second sees a live lease and gets `LEASE_HELD`. A fenced write and a takeover serialise the same way, which closes the zombie-write race the research reproduced. `UNIQUE(stream, stream_version)` is the backstop.
@@ -210,15 +210,15 @@ One tool call writes at most one event. Unset optional fields are omitted from t
 
 **Task state is a projection.** Replay folds one stream in `stream_version` order:
 
-- `task_created` starts the row. `task_updated` and `task_retargeted` overwrite the fields they name; `blocks_added` and `blocks_removed` edit `TaskRelation`.
+- `task_created` starts the row, always as `stream_version` 1. `task_updated` and `task_retargeted` overwrite the fields they name; `blocks_added` and `blocks_removed` edit `TaskRelation`.
 - `task_transitioned` sets `state`. Entering `done` sets `resolution` and `duplicate_of`; leaving it clears both. `pr_url` is set when present. Every `to` except `in-progress` clears the lease holder.
 - `task_claimed` sets the lease holder (the actor) and epoch. `task_released` and `lease_broken` clear the holder.
 - `task_commented` and `task_imported` change nothing but `version`.
-- Every event sets `version = stream_version`. `created_at` is the first event's `occurred_at`; `updated_at` is the last event's `recorded_at`.
+- Every event sets `version = stream_version`. `created_at` is `task_created.occurred_at`; `updated_at` is the last event's `recorded_at`.
 
 The drift test asserts that replay equals the stored `Task` row, its `TaskRelation` rows, and the lease's `holder` and `epoch`. `expires_at` is outside the comparison because renewals are not logged.
 
-#26's flow metrics read `task_created` and `task_transitioned` (`to`, `occurred_at`): cycle time runs from the first `in-progress` to the last `done`, lead time from the first event to the last `done`, as `kicore/flow_metrics.py` defines them.
+#26's flow metrics read `task_created` and `task_transitioned` (`to`, `resolution`, `occurred_at`): cycle time runs from the first `in-progress` to the last `done`, lead time from `task_created.occurred_at` to the last `done`, as `kicore/flow_metrics.py` defines them.
 
 ## MCP tool contracts
 
@@ -370,7 +370,7 @@ manage.py import_github_issues --tenant weyucou --project task-management \
 
 - Every imported task is `kind=task`, `origin=github_import`, with no `spec_version` (D1). `task_imported`, written by `system:import_github_issues`, closes the issue's imported history.
 - Stop labels (`ellen:manual-only`, `blocked`, `needs:decision`) stay as data. ibuki does not enforce them in v1; an agent's preflight reads them as it reads GitHub labels today.
-- An issue's events are sorted by `occurred_at` and appended in that order, in one transaction per issue. Relations follow in a second pass, once every issue in the run has a task: one `task_updated` per task that gains a `parent` or `blocks`.
+- An issue's events are appended in one transaction per issue: `task_created` first, as `stream_version` 1, then its status changes and comments in `occurred_at` order. A comment older than the first status change still follows `task_created`, which starts the row. Relations follow in a second pass, once every issue in the run has a task: one `task_updated` per task that gains a `parent` or `blocks`.
 - **Idempotency.** Each imported event's key is `import:github:<node_id>` of its GitHub source: the issue for `task_created`, the status-change item, the comment. `task_imported` takes `import:github:<issue node_id>:imported`, and the relations `task_updated` takes `import:github:<issue node_id>:relations`. `TaskExternalRef(tenant, "github", <issue node_id>)` maps the issue to its task. A re-run creates nothing twice: for an imported issue it appends only comments it has not seen. An existing key is skipped whatever its fingerprint, so an edited GitHub comment is not re-imported. MCP refuses the `import:` prefix ([limits](#mcp-tool-contracts)), so only the import writes these keys. A re-run never mirrors later GitHub changes to title, labels or column: ibuki is the system of record once a task exists.
 - **Report.** One entry per issue: task number, events written, dropped labels, unmapped fields. Printed to stdout; `--dry-run` prints the same report. Number collisions abort the run.
 - **Token.** The import and D2 share one read-only GitHub token (issues, pull requests, organisation projects). It is read at call time from `GITHUB_TOKEN`, else from Secrets Manager `IBUKI_GITHUB_TOKEN_SECRET_ID` (default `ibuki/github_token`): the pattern of the shipped Anthropic key.
@@ -486,6 +486,7 @@ Until F lands, an agent's `→ done` returns `PR_NOT_MERGED`, and a human closes
 | Racing claims: one winner | `test_leases.py::test_concurrent_claims_one_wins` (two connections, `TransactionTestCase`) |
 | Expired-lease takeover | `test_leases.py::test_takeover_records_previous_holder` |
 | A stale epoch is fenced | `test_leases.py::test_stale_epoch_write_returns_lease_lost` (two connections, `TransactionTestCase`) |
+| A comment is fenced only by its own epoch | `test_leases.py::test_comment_with_stale_epoch_returns_lease_lost`, `::test_comment_without_epoch_never_refused` |
 | A holder's write renews | `test_leases.py::test_holder_write_renews_lease` |
 | Only a human breaks a lease | `test_leases.py::test_human_release_breaks_lease`, `::test_agent_release_of_other_lease_refused` |
 | No transition ends another principal's live lease | `test_leases.py::test_transition_on_other_live_lease_refused` (parametrised: edge × principal kind), `::test_human_breaks_lease_then_transitions` |
@@ -501,7 +502,7 @@ Until F lands, an agent's `→ done` returns `PR_NOT_MERGED`, and a human closes
 | `list_tasks` filters and pagination | `test_tools.py::test_list_tasks_filters` (parametrised: `state[]`, `assignee=me`, `requirement`, `spec_version`, `claimable`, `flag`), `::test_list_tasks_cursor_pages` |
 | Import field mapping | `test_import_github.py::test_field_mapping` (recorded GraphQL fixture) |
 | Board column → state | `test_import_github.py::test_column_maps_to_state` (parametrised: the six columns, `in-client-review` included; an unknown column; an open issue in `done`) |
-| Import keeps history and kicore lead time | `test_import_github.py::test_history_bypasses_transition_table`, `::test_created_at_is_first_status_change` |
+| Import keeps history and kicore lead time | `test_import_github.py::test_history_bypasses_transition_table`, `::test_created_at_is_first_status_change`, `::test_task_created_first_despite_older_comment` |
 | Import re-runs | `test_import_github.py::test_rerun_writes_nothing_twice`, `::test_rerun_appends_new_comments_only` |
 | A number collision aborts the import | `test_import_github.py::test_number_collision_aborts_before_any_write` |
 | State labels dropped and reported | `test_import_github.py::test_state_labels_dropped_and_reported` |

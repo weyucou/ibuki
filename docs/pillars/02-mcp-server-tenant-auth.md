@@ -38,6 +38,8 @@ Locked design for the multi-tenant MCP service that fronts ibuki. Sourced from t
 | Test DB | pytest-django + `postgres:16-alpine` in CI; docker-compose locally | Replaces moto-only |
 | Admin surface | Django admin for Tenant/Project/User/Token CRUD; `manage.py ibuki_bootstrap` for the first tenant + admin token | Replaces the original hand-rolled `ibuki-admin` CLI for most ops |
 
+The Auth, Token storage and Admin surface rows and `TOKEN_PEPPER` are the 2026-05-20 plan. What shipped is a tenant-only `ApiToken`, hashed with unpeppered SHA-256 and managed by `manage.py` commands: see [Tenant isolation chokepoint](#tenant-isolation-chokepoint) and [Token lifecycle](#token-lifecycle).
+
 ## Data model (Django ORM, abridged)
 
 `tenants/models.py`
@@ -111,16 +113,16 @@ Every lookup is `Project.objects.get(tenant=current_tenant(), name=…)`, with t
 
 ## Tenant isolation chokepoint
 
-1. Django middleware `tenants.middleware.TenantContextMiddleware` parses `Authorization: Bearer …`, looks up `Token` by `sha256(pepper || token)` (single indexed ORM call), validates `revoked_at` / `expires_at`, binds `request.tenant`, `request.user`, `request.token_role` and `structlog.contextvars`.
+1. `tenants.tokens.lookup_active_token` hashes the bearer value with SHA-256 and looks up an active `ApiToken` in one indexed query. Django's `tenants.middleware.TenantMiddleware` calls it and binds `request.tenant`, `request.api_token` and the structlog `tenant_id` and `token_id`. The mounted MCP app bypasses Django's middleware, so `mcp_server.auth.TenantAuthASGIMiddleware` makes the same call and binds the tenant and a request id through `mcp_server.context.tenant_context`. Both answer a missing, unknown or revoked token with `401`. The planned `Token` lookup, with its pepper, expiry, user and role, was never built; [pillar 7](07-task-orchestration.md#what-grounding-changed) adds `current_token()`.
 2. Each query scopes itself to `current_tenant()` explicitly. A lookup by name and a list filter on the tenant; a lookup by id compares the row's tenant and refuses a mismatch, logging it. The planned `TenantScopedManager`, a default queryset filtered by `request.tenant` with an admin-only `unscoped()` bypass, was never built: `ibuki-backend@main` (`f777794`) has none, and [pillar 7](07-task-orchestration.md#what-grounding-changed) follows the explicit pattern.
-3. MCP tools read `tenants.utils.current_tenant()` (contextvar) — **no MCP tool accepts a tenant parameter**. A project lookup runs inside that tenant filter ([Project selection](#project-selection)), so another tenant's project is not found rather than refused.
+3. MCP tools read `mcp_server.context.current_tenant()` (contextvar) — **no MCP tool accepts a tenant parameter**. A project lookup runs inside that tenant filter ([Project selection](#project-selection)), so another tenant's project is not found rather than refused.
 4. Defence in depth: `Spec.save()`, `Proposal.save()` and `Task.save()` ([pillar 7](07-task-orchestration.md#data-model)) raise `CrossTenantError` if `self.project.tenant_id != self.tenant_id`. The guard compares the row with itself, so it also holds in Django admin, where no request tenant is bound.
 
 ## Token lifecycle
 
-- **Issuance** — `manage.py issue_token` (or Django admin): generate 32 random bytes → base64url → prefix `ibk_`; compute `sha256(pepper || token)`; write `Token` row; print raw token **once** to stdout, never logged.
-- **Verification** — middleware hashes the bearer value and does a single indexed lookup; reject if missing, revoked, or expired.
-- **Revocation** — set `revoked_at`; effective on next request (no caching in v1).
+- **Issuance** — `manage.py issue_token <org_slug>`: generate 32 random bytes → base64url → prefix `ibk_`; compute `sha256(token)`; write an `ApiToken` row; print the raw token **once** to stdout, never logged. A new `org_slug` creates its tenant.
+- **Verification** — `lookup_active_token` ([item 1](#tenant-isolation-chokepoint)); reject if missing, unknown or revoked. A token does not expire in v1.
+- **Revocation** — `manage.py revoke_token <token_id>` sets `is_active=False` and stamps `revoked_at`; effective on next request (no caching in v1).
 
 ## Logging contract
 
