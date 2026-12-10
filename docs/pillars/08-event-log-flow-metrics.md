@@ -2,7 +2,7 @@
 
 Locked design for the append-only event log and the flow metrics computed from it. Every proposal verdict, spec lock, release cut and task change is a row in one `events.Event` table, and current state is a projection of those rows, written in the same transaction. The LLM judge never edits a proposal: its verdict is a `proposal_judged` event whose actor is the model, and only the proposer's response adopts a counter draft. Cycle time, lead time and throughput come from task events, defined as `kicore/flow_metrics.py` reports them today, and `ibuki.flow_metrics` serves them over MCP. The pillar replaces `weyucou/issue-tracker` and the GitHub collector behind the `ellen-flow-metrics-daily` cron ([Parity and retirement](#parity-and-retirement)).
 
-Sourced from [issue #26](https://github.com/weyucou/ibuki/issues/26), its resolved answers, and the research entries [`agent-task-tracker-design.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/agent-task-tracker-design.md) ([research-playbook#92](https://github.com/weyucou/research-playbook/issues/92)) and [`requirements-spec-traceability-for-agents.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/requirements-spec-traceability-for-agents.md). Grounded against `weyucou/ibuki-backend@main` (`f777794`): `proposals/{models,states,engine,escalation}.py`, `proposals/judge/{client,schema}.py`, `specs/models.py`, `releases/{models,manifest}.py`, `tenants/models.py`, `mcp_server/{tools,context,auth}.py` and `conformance/models.py`. Also against `weyucou/ellen-core@main` (`3357cbf`): [`kicore/flow_metrics.py`](https://github.com/weyucou/ellen-core/blob/main/kicore/flow_metrics.py), `kicore/retro_metrics.py` and `kicore/cron/defaults.py`; the pillar 7 draft in [PR #28](https://github.com/weyucou/ibuki/pull/28) (`05a96c0`); and Django 5.2.14. The trigger, the constraints and the metrics query below were run on Postgres 17.8, and the [worked example](#worked-example) was checked against kicore's `compute_issue_metrics`.
+Sourced from [issue #26](https://github.com/weyucou/ibuki/issues/26), its resolved answers, and the research entries [`agent-task-tracker-design.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/agent-task-tracker-design.md) ([research-playbook#92](https://github.com/weyucou/research-playbook/issues/92)) and [`requirements-spec-traceability-for-agents.md`](https://github.com/weyucou/research-playbook/blob/main/software-engineering/requirements-spec-traceability-for-agents.md). Grounded against `weyucou/ibuki-backend@main` (`f777794`): `proposals/{models,states,engine,escalation}.py`, `proposals/judge/{client,schema}.py`, `specs/models.py`, `releases/{models,manifest}.py`, `tenants/models.py`, `mcp_server/{tools,context,auth}.py` and `conformance/models.py`. Also against `weyucou/ellen-core@main` (`3357cbf`): [`kicore/flow_metrics.py`](https://github.com/weyucou/ellen-core/blob/main/kicore/flow_metrics.py), `kicore/retro_metrics.py` and `kicore/cron/defaults.py`; the pillar 7 draft in [PR #28](https://github.com/weyucou/ibuki/pull/28) (`fb88f2c`); and Django 5.2.14. The trigger, the constraints and the metrics query below were run on Postgres 17.8, and the [worked example](#worked-example) was checked against kicore's `compute_issue_metrics`.
 
 ## Status
 
@@ -10,9 +10,11 @@ Sourced from [issue #26](https://github.com/weyucou/ibuki/issues/26), its resolv
 |---|---|
 | Resolved answers 1–7, below | locked: the answer window closed 2026-12-06 03:45 UTC with no reply |
 | [Event envelope](#event-envelope) | locked here. Pillar 7 ([PR #28](https://github.com/weyucou/ibuki/pull/28)) left it provisional and defers to it; its two additions are `actor_kind=llm` and `correlation_id` |
+| [Task events](#task-events) | pillar 7's nine types, plus one payload field: a `task_created` in `done` carries `resolution`. Posted on [PR #28](https://github.com/weyucou/ibuki/pull/28) for pillar 7 to apply |
 | [Proposal event mapping](#proposal-events) | locked against the shipped state machine. Pillar 3 has no design doc yet ([#9](https://github.com/weyucou/ibuki/issues/9)): [open item 1](#open-items) |
 | [D1–D4](#decisions) | defaults stand unless a `**DECISION**` comment on #26 overrides them |
 | `BEFORE TRUNCATE` trigger and DB grants | deferred to [ibuki-backend#14](https://github.com/weyucou/ibuki-backend/issues/14), see [Storage and immutability](#storage-and-immutability) |
+| [Child issues](#child-issue-split) | filed in `backlog` without `action:plan`: A–D and F in ibuki-backend, E in ellen-core |
 
 The envelope, storage, immutability, projections, idempotency, metric definitions and the `ibuki.flow_metrics` contract are **locked**. The [child issue split](#child-issue-split) lists what each child depends on.
 
@@ -29,7 +31,7 @@ Resolved answers ([#26](https://github.com/weyucou/ibuki/issues/26)):
 ## What grounding changed
 
 1. **Events are per-domain today.** `proposals.ProposalEvent(proposal, from_state, to_state, created_at)` is the only event table. It is append-only in the application layer: `save()` on an existing row, queryset `update()` and `delete()` raise `AppendOnlyEventError`. It has no actor, payload or idempotency key, and creating a proposal writes no event.
-2. **Every proposal state change goes through `Proposal.transition_to()`**: a compare-and-swap on `version` plus a `ProposalEvent` insert, in one `transaction.atomic()`. That method is where the log plugs in. `submit_proposal`, `_resubmit`, `_judge_round`, `escalation.escalate()` and the three respond actions (`accept_verdict`, `reject_verdict`, `counter`) all call it.
+2. **Every proposal state change goes through `Proposal.transition_to()`**: a compare-and-swap on `version` plus a `ProposalEvent` insert, in one `transaction.atomic()`. `version` defaults to 0, and each transition adds 1. That method is where the log plugs in. `submit_proposal`, `_resubmit`, `_judge_round`, `escalation.escalate()` and the three respond actions (`accept_verdict`, `reject_verdict`, `counter`) all call it.
 3. **A verdict overwrites a column.** `_judge_round` writes each verdict to `Proposal.judge_verdict`, over the previous round's. An earlier verdict survives in the `ProposalResponse` row that answered it.
 4. **The judge's model is resolved per call.** `JudgeOutcome.model` is `Tenant.judge_model`, else `IBUKI_JUDGE_MODEL`, else `claude-sonnet-5` (`judge.client.resolve_model`). `Tenant.judge_model` is blank unless a tenant opts up, so the actor reads `JudgeOutcome.model`.
 5. **Locks and releases write no event.** `Release` and `ReleaseItem` are insert-only (`ReleaseImmutableError`), and `SpecVersion.lock()` sets `locked_at` one-way. Pillar 4 children 3 and 4 (`cut_release` and the real `ibuki.lock`) are not filed yet, so their event writes go into them.
@@ -39,6 +41,7 @@ Resolved answers ([#26](https://github.com/weyucou/ibuki/issues/26)):
 9. **kicore's definitions, read from the code.** Cycle time runs from the first `in-progress` status to the last `done` status, falling back to `closed_at`. Lead time runs from the first status change to the same end. Throughput counts closed non-PR issues. Both times are `statistics.median` in hours, over `--days 30`. **Quirk:** `get_closed_issues` passes `since`, which filters on `updated_at`, so an issue closed before the window and touched inside it is counted.
 10. **The collector has two readers.** `ellen-flow-metrics-daily` (`builtin-flow-metrics-daily`) runs `uv run python -m kicore.flow_metrics --days 30` daily at 06:00 JST and commits `metrics/<YYYY-MM>.md` to `main` of a local `issue-tracker` checkout. `ellen-weekly-summary` step 4 runs `kicore.retro_metrics --days 7`, which calls the same `collect_metrics()` for its median cycle time. Nothing else writes to `issue-tracker`.
 11. **The SOP has its own report.** sops [`procedures/continuous-improvement.md` → Flow Metrics](https://github.com/weyucou/sops/blob/main/procedures/continuous-improvement.md#flow-metrics) is produced by `sops-flow`, which starts lead time at issue creation, and rules "No median without its coverage".
+12. **Pillar 7's import writes an issue's first board status into `task_created`**: its `occurred_at` and its `state`. Only later status changes become `task_transitioned` ([PR #28](https://github.com/weyucou/ibuki/pull/28) → GitHub import). That first status can be `in-progress` or `done`, and kicore counts `transitions[0]` for both its start and its end. A native `create_task` starts in `backlog` or `planned`.
 
 Changes from the issue's implementation plan (2026-12-07):
 
@@ -53,6 +56,8 @@ Changes from the issue's implementation plan (2026-12-07):
 | `--closed-since` imports closed issues | also gives a closed issue whose last column is not `done` a closing transition at `closedAt`: kicore's `closed_at` fallback. Without it throughput cannot match | [Parity run](#parity-run-r2) |
 | response `{window, throughput, …}` | adds `projects` (D4's footer) and `cycle_time_count` (the SOP's coverage rule, fact 11) | [Flow metrics tool](#flow-metrics-tool) |
 | pillar 7's "ten types" | nine: pillar 7 dropped `lease_renewed` | [Task events](#task-events) |
+| cycle time and throughput read `task_transitioned` only | a `task_created` is a move too, into its `state`: pillar 7's import writes the first board status there, and kicore counts `transitions[0]` (fact 12; PR #29 review) | [Definitions](#definitions), [Query](#query) |
+| children filed after the doc merges (step 6) | filed before the merge, in `backlog` without `action:plan`, as #27 did for #24: AC 5 needs them before #26 closes (PR #29 review) | [Child issue split](#child-issue-split) |
 
 ## Architecture decisions
 
@@ -217,7 +222,9 @@ One `submit` writes up to three events: `proposal_submitted`, `proposal_rule_che
 
 Pillar 7's nine types, by name: `task_created`, `task_updated`, `task_retargeted`, `task_claimed`, `task_released`, `lease_broken`, `task_transitioned`, `task_commented`, `task_imported`. Their writers, payloads and fold are pillar 7's ([PR #28](https://github.com/weyucou/ibuki/pull/28) → Events (pillar 8 contract)), and task semantics stay in [#25](https://github.com/weyucou/ibuki/issues/25). One task call writes at most one event, so that event carries the call's key.
 
-Flow metrics read two of them: `task_created` and `task_transitioned` (`to`, `resolution`, `occurred_at`).
+One addition to pillar 7's payloads: a `task_created` whose `state` is `done` carries `resolution`. Only an import writes one (fact 12). Pillar 7 imports an open issue in `done` as `completed`, and the [parity run](#parity-run-r2) takes a closed issue's `stateReason`. Without the field, the fold and the metrics would see a `done` task with no resolution.
+
+Flow metrics read two of them: `task_created` (`state`, `resolution`, `occurred_at`) and `task_transitioned` (`to`, `resolution`, `occurred_at`).
 
 ### Legacy type
 
@@ -245,7 +252,7 @@ Flow metrics read two of them: `task_created` and `task_transitioned` (`to`, `re
    It stops raw SQL, cascades and the table owner, which is the role tests run as. SQLSTATE `42501` reaches Django as `ProgrammingError`, the class #14's revoked grants raise, so tests written now still hold after #14. One trigger needs no new dependency such as django-pgtrigger.
 3. **Grants**, with #14: the runtime role gets `SELECT, INSERT` on `events_event` and does not own it, because an owner can disable triggers. `ProposalEvent` and the releases carry the same deferral.
 
-**No `BEFORE TRUNCATE` trigger.** The research entry adds one, since `TRUNCATE` skips row triggers. It would fail every `TransactionTestCase` teardown: `flush` truncates every table (fact 8), and pillars 4 and 7 depend on those tests. #14's grants close `TRUNCATE` for the runtime role.
+**No `BEFORE TRUNCATE` trigger.** The research entry adds one, since `TRUNCATE` skips row triggers. It would fail every `TransactionTestCase` teardown: `flush` truncates every table (fact 8), and pillars 4 and 7 depend on those tests. #14's grants close `TRUNCATE` for the runtime role. [research-playbook#104](https://github.com/weyucou/research-playbook/pull/104) adds this caveat to the entry.
 
 **Schema evolution.** A new envelope column is nullable or has a `db_default`. A payload change bumps `schema_version`, and readers upcast. No migration backfills an event.
 
@@ -278,7 +285,7 @@ def append(
 | Release | nothing: `Release` and `ReleaseItem` are the immutable record | `manifest_json` (`manifest_hash`) |
 | Task | `Task`, `TaskRelation`, the lease's `holder` and `epoch` (pillar 7) | none: task events carry their own text |
 
-- **Proposal fold** (`proposals/projection.py`). Start at `state=submitted`, `round=1`, `escalation_reason=""`. Each event sets `state = to`, `round` from its payload, and `version = stream_version`. An event with `to=escalated` sets `escalation_reason` from `reason`. `Proposal.version` becomes the `stream_version` of the last event applied, as `Task.version` is: a new proposal starts at 1 with its `proposal_submitted`, so the compare-and-swap and the stream agree on one number.
+- **Proposal fold** (`proposals/projection.py`). Start at `state=submitted`, `round=1`, `escalation_reason=""`. Each event sets `state = to`, `round` from its payload, and `version = stream_version`. An event with `to=escalated` sets `escalation_reason` from `reason`. `Proposal.version` becomes the `stream_version` of the last event applied, as `Task.version` is: a new proposal starts at 1 with its `proposal_submitted`, so the compare-and-swap and the stream agree on one number. The field defaults to 0 today (fact 2), so child B changes the default to 1 ([Migration](#migration-from-proposalevent), step 2).
 - **Payload-derived columns** (`feature_id`, `schema_version`, `scope_in`, `supersedes`) follow `payload`, as `_payload_fields()` writes them today.
 - **`judge_verdict` is content.** A verdict's reasoning and counter draft are text about the spec, so the event holds the decision, its confidence, the model and `verdict_hash` (answer 5). No verdict is lost: the latest sits in `Proposal.judge_verdict`, and each earlier one in the `ProposalResponse` that answered it. The judge writes only to a row in `rule_passed`, and a row gets there by a first submission, with no verdict yet, or by a `counter`, which stores the verdict it answers.
 - **Drift test, per aggregate:** replay equals the stored fields, and each hash equals `sha256_hex` of its content column. A copied stream (`schema_version` 0) cannot rebuild `round`, so the proposal test skips it; such streams exist only in dev databases (fact 7).
@@ -313,7 +320,7 @@ Keyless writes stay safe to retry. A retried `submit` adopts its stranded row or
 Child B, in order. Migration numbers are set at merge time.
 
 1. A `RunPython` migration in `proposals` copies each `ProposalEvent`, per proposal in `(created_at, pk)` order, to a `proposal_transitioned` event: `schema_version=0`, `stream_version` 1, 2, …, `actor=system:migration`, `actor_kind=system`, `occurred_at=created_at`, payload `{from, to}`, one `correlation_id` for the run. A proposal whose event count differs from its `version` stops the migration. It has no reverse, because events cannot be deleted.
-2. The code moves: `Proposal.transition_to()` appends through `events.append()`, and creating a proposal appends `proposal_submitted` in the insert's transaction.
+2. The code moves: `Proposal.transition_to()` appends through `events.append()`, and creating a proposal appends `proposal_submitted` in the insert's transaction. The `Proposal.version` default changes from 0 to 1, so a new row starts at its first event's `stream_version` and the first compare-and-swap expects 1. Existing rows keep the `version` that step 1 checked.
 3. A second migration deletes `ProposalEvent` and its guard.
 
 Dev and test data only (fact 7).
@@ -324,19 +331,21 @@ Dev and test data only (fact 7).
 
 | Metric | kicore (`compute_issue_metrics`) | ibuki (`events/metrics.py`) |
 |---|---|---|
-| Cycle time | first `in-progress` status → last `done` status, else `closed_at`. None if never `in-progress` | first `task_transitioned` to `in-progress` → last to `done`. None if never `in-progress` |
+| Cycle time | first `in-progress` status → last `done` status, else `closed_at`. None if never `in-progress` | first move to `in-progress` → last move to `done`. None if never `in-progress` |
 | Lead time | first status change → the same end | `task_created.occurred_at` → the same end. On import, that is the first board status change (pillar 7) |
-| Throughput | closed issues, PRs excluded, any close reason | tasks whose latest transition is to `done` and whose last `done` falls in the window, any `resolution` |
+| Throughput | closed issues, PRs excluded, any close reason | tasks whose latest move is to `done` and whose last `done` falls in the window, any `resolution` |
 | Throughput, completed | — | the same with `resolution='completed'`: new, beside the parity number |
 | Median | `statistics.median` of the non-null values, in hours | `percentile_cont(0.5)`, which skips NULLs and interpolates an even count the same way, in hours |
 | Coverage | — | `cycle_time_count`, the tasks behind the cycle-time median. The SOP: "No median without its coverage" |
 | Window | the last `--days` (30), by `updated_at` (fact 9) | last `done` in `[now − days, now)`, as the SOP's throughput counts |
 
+A **move** is a `task_transitioned`, into its `to`, or a `task_created`, into its `state`. kicore's moves are an issue's board status changes from `transitions[0]` on. Pillar 7's import writes the first of those as `task_created` and only the later ones as `task_transitioned` (fact 12). An imported task that entered the board in `in-progress` therefore starts its cycle at `task_created`. One whose first and only status is `done` is done there, with a lead time of 0. A native task starts in `backlog` or `planned`, so only its `task_transitioned` events reach `in-progress` or `done`.
+
 Lead time reads `task_created.occurred_at`, not the stream's earliest `occurred_at`: an imported comment can carry a GitHub time from before the first status change.
 
 ### Worked example
 
-A report run at 2026-12-07 06:00 JST with `days=30` covers `[2026-11-06T21:00Z, 2026-12-06T21:00Z)`. Five task streams in project `ibuki`, showing the events that decide each result (gaps in `v` are other events):
+A report run at 2026-12-07 06:00 JST with `days=30` covers `[2026-11-06T21:00Z, 2026-12-06T21:00Z)`. Seven task streams in project `ibuki`, showing the events that decide each result (gaps in `v` are other events). `#31` and `#32` were imported, so their `task_created` holds their first board status (fact 12):
 
 | Task | `v` | Event | `occurred_at` (UTC) |
 |---|---|---|---|
@@ -357,6 +366,9 @@ A report run at 2026-12-07 06:00 JST with `days=30` covers `[2026-11-06T21:00Z, 
 | `#9` | 3 | → `done`, `completed` | 10-30 00:00 |
 | `#21` | 2 | → `done`, `completed` | 11-16 00:00 |
 | | 3 | → `backlog` (reopened) | 11-18 00:00 |
+| `#31` | 1 | `task_created` in `in-progress` (imported) | 11-20 09:00 |
+| | 5 | → `done`, `completed` | 11-21 21:00 |
+| `#32` | 1 | `task_created` in `done`, `completed` (imported: its only status) | 11-27 12:00 |
 
 | Task | Cycle time | Lead time | Counted |
 |---|---|---|---|
@@ -365,33 +377,40 @@ A report run at 2026-12-07 06:00 JST with `days=30` covers `[2026-11-06T21:00Z, 
 | `#20` | none: never `in-progress` | 24.0 h | yes, in `throughput` only |
 | `#9` | — | — | no: done before the window |
 | `#21` | — | — | no: reopened and open |
+| `#31` | 11-20 09:00 → 11-21 21:00 = 36.0 h, from `task_created` | 36.0 h | yes |
+| `#32` | none: never `in-progress` | 0.0 h: created in `done` | yes, done at `task_created` |
 
-The result is `throughput` 3, `throughput_completed` 2, `median_cycle_time_hours` 268.5 (the mean of 57.0 and 480.0) over `cycle_time_count` 2, and `median_lead_time_hours` 104.1 (the middle of 24.0, 104.1 and 504.0). kicore's `compute_issue_metrics` returns the same per-issue numbers from the matching board history, with `#20` closed as not planned from `backlog` and taking the `closed_at` fallback, and `statistics.median` gives the same medians.
+The result is `throughput` 5, `throughput_completed` 4, `median_cycle_time_hours` 57.0 (the middle of 36.0, 57.0 and 480.0) over `cycle_time_count` 3, and `median_lead_time_hours` 36.0 (the middle of 0.0, 24.0, 36.0, 104.1 and 504.0). kicore's `compute_issue_metrics` returns the same per-issue numbers from the matching board history. There, `#20` is closed as not planned from `backlog` and takes the `closed_at` fallback, and `#31` and `#32` enter the board in `in-progress` and `done`. `statistics.median` gives the same medians. Read from `task_transitioned` alone, `#31` would have no cycle time and `#32` would not count: `throughput` 4 and a median cycle time of 268.5.
 
 ### Query
 
 `events/metrics.py`, with the tenant, the project (null for the whole tenant) and the window as parameters:
 
 ```sql
-WITH task AS (
-    SELECT stream, project_id,
-           min(occurred_at) FILTER (WHERE type = 'task_created')                                         AS created_at,
-           min(occurred_at) FILTER (WHERE type = 'task_transitioned' AND payload->>'to' = 'in-progress') AS started_at,
-           max(occurred_at) FILTER (WHERE type = 'task_transitioned' AND payload->>'to' = 'done')        AS done_at,
-           (array_agg(payload ORDER BY stream_version DESC)
-                FILTER (WHERE type = 'task_transitioned'))[1]                                            AS last_move
+WITH move AS (
+    SELECT stream, project_id, type, stream_version, occurred_at,
+           CASE type WHEN 'task_created' THEN payload->>'state'
+                     ELSE payload->>'to' END AS to_state,
+           payload->>'resolution'            AS resolution
       FROM events_event
      WHERE tenant_id = %(tenant)s
        AND (%(project)s::bigint IS NULL OR project_id = %(project)s)
        AND type IN ('task_created', 'task_transitioned')
+), task AS (
+    SELECT stream, project_id,
+           min(occurred_at) FILTER (WHERE type = 'task_created')    AS created_at,
+           min(occurred_at) FILTER (WHERE to_state = 'in-progress') AS started_at,
+           max(occurred_at) FILTER (WHERE to_state = 'done')        AS done_at,
+           (array_agg(to_state ORDER BY stream_version DESC))[1]   AS last_state,
+           (array_agg(resolution ORDER BY stream_version DESC))[1] AS resolution
+      FROM move
      GROUP BY stream, project_id
 ), done AS (
-    SELECT stream, project_id, done_at,
-           last_move->>'resolution'                        AS resolution,
+    SELECT stream, project_id, done_at, resolution,
            extract(epoch FROM done_at - started_at) / 3600 AS cycle_time_hours,
            extract(epoch FROM done_at - created_at) / 3600 AS lead_time_hours
       FROM task
-     WHERE last_move->>'to' = 'done'
+     WHERE last_state = 'done'
        AND done_at >= %(start)s AND done_at < %(end)s
 )
 SELECT count(*)                                                      AS throughput,
@@ -402,13 +421,13 @@ SELECT count(*)                                                      AS throughp
   FROM done;
 ```
 
-`group_by=project` groups the last select by `project_id`, and `include_items` returns the `done` rows. There is no metrics table: the query scans the tenant's task events through `Index(tenant, type)`, well inside answer 6's threshold.
+`move` reads a `task_created` as the move into its `state` ([Definitions](#definitions)). `group_by=project` groups the last select by `project_id`, and `include_items` returns the `done` rows. There is no metrics table: the query scans the tenant's task events through `Index(tenant, type)`, well inside answer 6's threshold.
 
 ### Deviations from kicore
 
 1. **Window (D3).** kicore's `since` filters on `updated_at`, so it also counts an issue closed before the window and touched inside it. ibuki counts a task by its last `done`. On one history kicore reads at or above ibuki.
 2. **Done is the close.** kicore counts closed issues; an open issue sitting in the `done` column is not one. In ibuki, `done` is the close. Pillar 7 imports an open issue in `done` as `done`, and it counts.
-3. **No `closed_at` fallback.** Every ibuki close is a `done` event. The parity import adds a closing `done` for a closed issue whose last column is something else ([Parity run](#parity-run-r2)).
+3. **No `closed_at` fallback.** Every ibuki close is a `done` event. The parity import adds a closing `done` for a closed issue whose last column is something else ([Parity run](#parity-run-r2)). kicore ends such an issue at its last earlier `done`, if it has one, even though the issue left `done` before it closed. The closing transition ends it at `closedAt` instead, so its times differ, and the R2 report names it.
 4. **Every task has a lead time.** kicore has none for a closed issue that never changed status, yet counts it in throughput. Every ibuki task starts with `task_created`, so the lead-time median can have more samples than kicore's.
 5. **Scope.** kicore reads every closed issue of each repo with an item on one of the org's first 20 boards, boarded or not. ibuki reads one project or all of the tenant's (D2, D4).
 6. **One state machine.** kicore merges status changes from every board an issue sits on and matches the strings `in-progress` and `done`, so a renamed column yields `N/A`. ibuki's states are an enum.
@@ -432,11 +451,11 @@ SELECT count(*)                                                      AS throughp
 {
   "window": {"start": "2026-11-06T21:00:00Z", "end": "2026-12-06T21:00:00Z", "days": 30},
   "projects": ["ibuki"],               // every project the numbers cover: D4's footer
-  "throughput": 3,
-  "throughput_completed": 2,
-  "median_cycle_time_hours": 268.5,    // null when no counted task has a cycle time
-  "cycle_time_count": 2,
-  "median_lead_time_hours": 104.083,
+  "throughput": 5,
+  "throughput_completed": 4,
+  "median_cycle_time_hours": 57.0,     // null when no counted task has a cycle time
+  "cycle_time_count": 3,
+  "median_lead_time_hours": 36.0,
   "groups": null,                      // group_by=project: one entry per project, the fields above
   "items": null                        // include_items: [{task_id, project, number, done_at, resolution,
                                        //   cycle_time_hours, lead_time_hours}], newest done_at first
@@ -453,11 +472,11 @@ SELECT count(*)                                                      AS throughp
 
 | # | Step | Owner | Gate |
 |---|---|---|---|
-| R1 | Children A–C merge | ibuki-backend | — |
-| R2 | [Parity run](#parity-run-r2): one 30-day window, ibuki beside kicore; the report goes on #26 | child D | throughput equal; each median within 5 %; every difference explained |
-| R3 | Repoint ellen-core. `ellen-flow-metrics-daily` calls `ibuki.flow_metrics` (`days=30`) and posts the summary to Slack; `kicore.retro_metrics` reads `median_cycle_time_hours` from `ibuki.flow_metrics` (`days=7`). Delete the GitHub collector, its tests and the `issue-tracker` commit step | ellen-core child E (Ellen) | R2 passed; [ibuki-backend#14](https://github.com/weyucou/ibuki-backend/issues/14) deployed; an `agent` token for tenant `weyucou` in Ellen's environment |
-| R4 | Freeze `weyucou/issue-tracker`: close issue #7 and PRs #6 and #8 as superseded, then commit a README that points to ibuki. `metrics/2026-04.md` to `2026-12.md` stay readable | child F (Ellen) | R3 merged; one green daily run |
-| R5 | Archive `weyucou/issue-tracker` | child F: a human org admin (`ellen:manual-only`) | R4 |
+| R1 | Children A–C merge | ibuki-backend: [#69](https://github.com/weyucou/ibuki-backend/issues/69), [#70](https://github.com/weyucou/ibuki-backend/issues/70), [#71](https://github.com/weyucou/ibuki-backend/issues/71) | — |
+| R2 | [Parity run](#parity-run-r2): one 30-day window, ibuki beside kicore; the report goes on #26 | child D, [ibuki-backend#72](https://github.com/weyucou/ibuki-backend/issues/72) | throughput equal; each median within 5 %; every difference explained |
+| R3 | Repoint ellen-core. `ellen-flow-metrics-daily` calls `ibuki.flow_metrics` (`days=30`) and posts the summary to Slack; `kicore.retro_metrics` reads `median_cycle_time_hours` from `ibuki.flow_metrics` (`days=7`). Delete the GitHub collector, its tests and the `issue-tracker` commit step | child E, [ellen-core#405](https://github.com/weyucou/ellen-core/issues/405) (Ellen) | R2 passed; [ibuki-backend#14](https://github.com/weyucou/ibuki-backend/issues/14) deployed; an `agent` token for tenant `weyucou` in Ellen's environment |
+| R4 | Freeze `weyucou/issue-tracker`: close issue #7 and PRs #6 and #8 as superseded, then commit a README that points to ibuki. `metrics/2026-04.md` to `2026-12.md` stay readable | child F, [ibuki-backend#73](https://github.com/weyucou/ibuki-backend/issues/73): Ellen in an attended session (F is `ellen:manual-only`) | R3 merged; one green daily run |
+| R5 | Archive `weyucou/issue-tracker` | child F: a human org admin | R4 |
 
 After R3 the daily report lives in Slack. The log keeps every window recomputable, so no report file is kept. Projects not yet in ibuki drop out of the report, and its footer names the projects it covers (D4).
 
@@ -466,7 +485,7 @@ After R3 the daily report lives in Slack. The log keeps every window recomputabl
 `manage.py flow_metrics_parity --repo <owner/name> [--repo …] --days 30 --kicore-report <file>`, from child D:
 
 1. **A disposable database.** Events cannot be deleted, so the run writes a scratch tenant into a throwaway Postgres, never the dev database.
-2. **Import.** Each repo's issues closed in the window go into their own scratch project, through [ibuki-backend#64](https://github.com/weyucou/ibuki-backend/issues/64)'s importer and the `--closed-since` option child D adds; pillar 7 imports open issues only. A closed issue whose last column is not `done` gets a closing `task_transitioned` to `done` at `closedAt`, with `resolution` from `stateReason` and actor `system:flow_metrics_parity`: kicore's `closed_at` fallback.
+2. **Import.** Each repo's issues closed in the window go into their own scratch project, through [ibuki-backend#64](https://github.com/weyucou/ibuki-backend/issues/64)'s importer and the `--closed-since` option child D adds; pillar 7 imports open issues only. A closed issue whose last column is not `done` gets a closing `task_transitioned` to `done` at `closedAt`, with `resolution` from `stateReason` and actor `system:flow_metrics_parity`: kicore's `closed_at` fallback. An issue whose last column is `done` needs none, because its last move is already into `done`. When `done` was its only status, that move is its `task_created`, with `resolution` from `stateReason` ([Task events](#task-events)).
 3. **kicore.** `uv run python -m kicore.flow_metrics --dry-run --days 30`, run at the same time, writes the report the command reads. A kicore issue missing from the import closed before the window (D3): the report lists it and leaves it out of the comparison.
 4. **Compare** throughput, both medians, and each issue's cycle and lead time.
 
@@ -513,19 +532,19 @@ weyucou/ibuki-backend/
 
 ## Child issue split
 
-Filed after this doc merges, as the plan sets out: A–D and F in `weyucou/ibuki-backend`, E in `weyucou/ellen-core`. All share the DoD: gitleaks, ruff, pyright, pytest, security checklist.
+Filed before this doc merged, in `backlog` without `action:plan`, as #27 filed #24's children: A–D and F in `weyucou/ibuki-backend` (Ibuki board), E in `weyucou/ellen-core` (General Tasks board). Each carries `blocked` until its dependencies close, and F also carries `ellen:manual-only`. Once unblocked, a child moves to `planned` with `action:plan`. All share the DoD: gitleaks, ruff, pyright, pytest, security checklist.
 
-| # | Repo | Child | Complexity | Depends on |
+| # | Issue | Child | Complexity | Depends on |
 |---|---|---|---|---|
-| A | ibuki-backend | `events` app: `Event` and the envelope, `append()` and the correlation context, application guard and trigger, idempotency and fingerprint, read-only admin | medium | [#59](https://github.com/weyucou/ibuki-backend/issues/59) (`current_token()`, `principal_kind`) |
-| B | ibuki-backend | Proposal events: `transition_to()` → `append()`, the five types with the LLM actor, the `ProposalEvent` copy and removal, the proposal fold and drift test | medium | A |
-| C | ibuki-backend | `events/metrics.py`, `ibuki.flow_metrics`, the kicore-oracle test | medium | A, [#61](https://github.com/weyucou/ibuki-backend/issues/61), [#52](https://github.com/weyucou/ibuki-backend/issues/52) |
-| D | ibuki-backend | `flow_metrics_parity`, the importer's `--closed-since` with closing transitions, the R2 report on #26 | simple | C, [#64](https://github.com/weyucou/ibuki-backend/issues/64) |
-| E | ellen-core | Repoint `ellen-flow-metrics-daily` and `kicore.retro_metrics` to `ibuki.flow_metrics`, post to Slack, delete the GitHub collector and the `issue-tracker` commit | medium | D passed, [#14](https://github.com/weyucou/ibuki-backend/issues/14) |
-| F | ibuki-backend | Retire `weyucou/issue-tracker`: freeze, then archive (`ellen:manual-only`) | simple | E |
+| A | [ibuki-backend#69](https://github.com/weyucou/ibuki-backend/issues/69) | `events` app: `Event` and the envelope, `append()` and the correlation context, application guard and trigger, idempotency and fingerprint, read-only admin | medium | [#59](https://github.com/weyucou/ibuki-backend/issues/59) (`current_token()`, `principal_kind`) |
+| B | [ibuki-backend#70](https://github.com/weyucou/ibuki-backend/issues/70) | Proposal events: `transition_to()` → `append()`, the `Proposal.version` default 0 → 1, the five types with the LLM actor, the `ProposalEvent` copy and removal, the proposal fold and drift test | medium | A |
+| C | [ibuki-backend#71](https://github.com/weyucou/ibuki-backend/issues/71) | `events/metrics.py`, `ibuki.flow_metrics`, the kicore-oracle test | medium | A, [#61](https://github.com/weyucou/ibuki-backend/issues/61), [#52](https://github.com/weyucou/ibuki-backend/issues/52) |
+| D | [ibuki-backend#72](https://github.com/weyucou/ibuki-backend/issues/72) | `flow_metrics_parity`, the importer's `--closed-since` with closing transitions, the R2 report on #26 | simple | C, [#64](https://github.com/weyucou/ibuki-backend/issues/64) |
+| E | [ellen-core#405](https://github.com/weyucou/ellen-core/issues/405) | Repoint `ellen-flow-metrics-daily` and `kicore.retro_metrics` to `ibuki.flow_metrics`, post to Slack, delete the GitHub collector and the `issue-tracker` commit | medium | D passed, [#14](https://github.com/weyucou/ibuki-backend/issues/14) |
+| F | [ibuki-backend#73](https://github.com/weyucou/ibuki-backend/issues/73) | Retire `weyucou/issue-tracker`: freeze, then archive (`ellen:manual-only`) | simple | E |
 
 - Lock and release events go into pillar 4 children 3 and 4 ([pillar 4 → Child issue split](04-release-management.md#child-issue-split)), which depend on A.
-- [ibuki-backend#61](https://github.com/weyucou/ibuki-backend/issues/61) (task events) depends on A, in place of "#26's event-store child (not filed yet)".
+- [ibuki-backend#61](https://github.com/weyucou/ibuki-backend/issues/61) (task events) depends on A, which replaced its "#26's event-store child (not filed yet)".
 - E adds ellen-core's first MCP client: its dependencies are `croniter`, `flask`, `boto3`, `pydantic`, `jinja2` and `pyyaml`. A `claude` cron job with ibuki's MCP server configured is the alternative; E chooses.
 
 ## Testing strategy
@@ -541,17 +560,18 @@ Filed after this doc merges, as the plan sets out: A–D and F in `weyucou/ibuki
 | Payloads are closed per type | `test_types.py::test_payload_extra_field_refused` (parametrised over the catalogue) |
 | Idempotency | `test_service.py::test_repeated_key_returns_stored_event`, `::test_reused_key_other_fingerprint_refused`, `::test_concurrent_duplicate_one_wins` (two connections, `TransactionTestCase`) |
 | Every edge has one type | `proposals/tests/test_events.py::test_every_allowed_edge_has_one_type` (parametrised over `ALLOWED_TRANSITIONS`) |
+| A new proposal starts at version 1 | `test_events.py::test_submit_version_equals_stream_version` |
 | The verdict event | `test_events.py::test_judged_actor_is_model_that_ran`, `::test_judged_payload_holds_hash_not_reasoning` |
 | A failed revision writes nothing | `test_events.py::test_counter_failing_rules_writes_no_event` |
 | One call, one correlation id | `test_events.py::test_submit_events_share_correlation_id` |
 | Proposal row equals replay | `proposals/tests/test_projection.py::test_row_equals_replay` (`hypothesis` stateful test over submit and respond, stub judge) |
 | The `ProposalEvent` copy | `proposals/tests/test_migrations.py::test_events_copied_as_legacy` |
 | Lock and cut each append one event | pillar 4 child 4 `test_tools.py::test_lock_appends_spec_version_locked`; child 3 `test_cut_release.py::test_cut_appends_release_cut` |
-| Metrics equal kicore's | `events/tests/test_metrics.py::test_matches_kicore_oracle`: the same transitions through kicore's `compute_issue_metrics`, vendored from ellen-core `3357cbf` as the oracle, and through the query |
+| Metrics equal kicore's | `events/tests/test_metrics.py::test_matches_kicore_oracle`: the same transitions through kicore's `compute_issue_metrics`, vendored from ellen-core `3357cbf` as the oracle, and through the query. Includes an import whose first status is `in-progress` and one whose first and only status is `done` |
 | Medians | `test_metrics.py::test_median_matches_statistics_median` (`hypothesis`, even and odd counts) |
-| The worked example | `test_metrics.py::test_worked_example` (the five streams above) |
+| The worked example | `test_metrics.py::test_worked_example` (the seven streams above) |
 | Tool contract | `mcp_server/tests/test_flow_metrics_tool.py::test_project_optional_covers_tenant`, `::test_unknown_project_not_found`, `::test_other_tenant_project_not_found`, `::test_group_by_project_lists_every_project`, `::test_items_carry_no_titles`, `::test_days_out_of_range_invalid_arguments` |
-| Parity import | `events/tests/test_parity.py::test_closed_issue_without_done_column_gets_closing_transition`, `::test_kicore_issue_closed_before_window_reported` |
+| Parity import | `events/tests/test_parity.py::test_closed_issue_without_done_column_gets_closing_transition`, `::test_kicore_issue_closed_before_window_reported`, `::test_first_status_in_progress_keeps_cycle_time`, `::test_only_status_done_counted_without_closing_transition` |
 
 Two-connection tests are `TransactionTestCase`s on Postgres in CI. No test reaches GitHub or Anthropic.
 
