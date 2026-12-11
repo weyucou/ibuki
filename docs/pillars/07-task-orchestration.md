@@ -47,7 +47,7 @@ Changes from the issue's implementation plan (2026-12-05):
 | backward move `in-review → in-progress` only | adds the SOP rejects `in-review → planned` and `in-client-review → planned` | [States](#states-and-transitions) |
 | no tool writes `task_updated` or `task_retargeted` | adds `ibuki.update_task` and `ibuki.retarget_task` | [MCP](#mcp-tool-contracts) |
 | `task_coverage(project, spec_version)` | `task_coverage(spec_id, version?)`: a by-id call takes no `project` | [MCP](#mcp-tool-contracts) |
-| `Task.spec_version` `PROTECT` | `RESTRICT`, so a tenant delete still cascades | [Data model](#data-model) |
+| `Task.spec_version` `PROTECT` | `RESTRICT`, so a tenant delete still cascades until a task has events; pillar 8's `PROTECT` on `Event.tenant`/`project` then blocks it ([pillar 8 § Event envelope](08-event-log-flow-metrics.md#event-envelope)) | [Data model](#data-model) |
 | conditional upsert on `TaskLease` | a `Task` row lock opens every write | [Leases](#leases) |
 | `TenantScopedManager` | explicit `tenant=` filters (fact 6) | [Data model](#data-model) |
 
@@ -124,7 +124,7 @@ class TaskCounter(models.Model):      # per-project number allocator
 - `blocked_by` is the reverse read of `blocks`, and `child` of `parent`. Both ends of a relation, a `parent` and a `duplicate_of` are in one project. A self-block and a `parent` cycle are refused. A `parent` change also locks the project's `TaskCounter` row, so two concurrent re-parentings cannot close a cycle between them.
 - A `kind=task` row has a `spec_version` and ≥1 requirement (answer 1). A `chore` may have neither; a chore that cites a spec passes the same checks. D1 extends the exemption to `origin=github_import`.
 - `spec_version` is locked and belongs to the task's project. Each cited requirement appears in its `content["requirements"]`. A version without `requirements[]` (schema v0.1.0, or v0.2.0 with none) cannot anchor a `task`: file a `chore`, or re-propose the spec with requirements.
-- `RESTRICT` on `project` and `spec_version`: a project or spec version that a task cites cannot be deleted, yet a tenant delete cascades through, because the same cascade deletes the tasks. [Pillar 2](02-mcp-server-tenant-auth.md#uniqueness-keys) gives `Spec.project` the same reasoning.
+- `RESTRICT` on `project` and `spec_version`: a project or spec version that a task cites cannot be deleted, yet a tenant delete cascades through, because the same cascade deletes the tasks. That holds only until a task has events: `Event.tenant` and `Event.project` are `PROTECT` ([pillar 8 § Event envelope](08-event-log-flow-metrics.md#event-envelope)), so a tenant or project with task events cannot be deleted. `RESTRICT` stays, since the event FKs are what block the delete. [Pillar 2](02-mcp-server-tenant-auth.md#uniqueness-keys) gives `Spec.project` the same reasoning.
 - `Task.save()` calls `assert_project_in_tenant(self.project, self.tenant_id)` from #51. The guard compares the row with itself, so it holds in the admin and in the import command, where no request tenant is bound.
 - Every MCP query filters on `tenant=current_tenant()`.
 
@@ -180,16 +180,18 @@ The envelope below is the provisional draft. [Pillar 8 § Event envelope](08-eve
 
 | Field | Type | Notes |
 |---|---|---|
+| `id` | bigint identity | insert order only; transactions commit out of insert order, so nothing uses it as a checkpoint |
 | `event_id` | UUID | |
-| `tenant`, `project` | FK | |
+| `tenant`, `project` | FK | `PROTECT`: a tenant or project with events cannot be deleted |
 | `stream` | text | `task:<task_id>` |
 | `stream_version` | int | gapless per stream; `UNIQUE(stream, stream_version)` |
 | `type` | text | below |
 | `schema_version` | int | payload version. Upcast on read; never edit an event |
 | `actor` | text | `token:<pk>`; on import `github:<login>` or `system:import_github_issues` |
-| `actor_kind` | text | `agent` \| `human` (the token's `principal_kind` at write time) \| `github` \| `system` |
-| `occurred_at` | timestamptz | when it happened; GitHub's time on import. Metrics read it |
-| `recorded_at` | timestamptz | database clock at insert |
+| `actor_kind` | text | `agent` \| `human` (the token's `principal_kind` at write time) \| `github` \| `system` \| `llm` (pillar 8's `proposal_judged` only; task events never use it) |
+| `correlation_id` | UUID | the MCP `request_id`; shared by every event one call writes |
+| `occurred_at` | timestamptz | when it happened; defaults to the database clock (`Now()`), and only the import passes its own, GitHub's time. Metrics read it |
+| `recorded_at` | timestamptz | database clock at insert (`Now()`) |
 | `idempotency_key` | text | `UNIQUE(tenant, idempotency_key)`; `import:github:<node_id>` on import |
 | `request_fingerprint` | text | SHA-256 of the tool name and canonical arguments, key excluded |
 | `payload` | jsonb | below |
@@ -218,7 +220,7 @@ One tool call writes at most one event. Unset optional fields are omitted from t
 
 The drift test asserts that replay equals the stored `Task` row, its `TaskRelation` rows, and the lease's `holder` and `epoch`. `expires_at` is outside the comparison because renewals are not logged.
 
-#26's flow metrics read `task_created` and `task_transitioned` (`to`, `resolution`, `occurred_at`): cycle time runs from the first `in-progress` to the last `done`, lead time from `task_created.occurred_at` to the last `done`, as `kicore/flow_metrics.py` defines them.
+#26's flow metrics read `task_created` (`state`, `resolution`, `occurred_at`) and `task_transitioned` (`to`, `resolution`, `occurred_at`); a `task_created` is the move into its `state` ([pillar 8 § Definitions](08-event-log-flow-metrics.md#definitions)): cycle time runs from the first `in-progress` to the last `done`, lead time from `task_created.occurred_at` to the last `done`, as `kicore/flow_metrics.py` defines them.
 
 ## MCP tool contracts
 
@@ -501,7 +503,7 @@ Until F lands, an agent's `→ done` returns `PR_NOT_MERGED`, and a human closes
 | Project isolation | `test_tools.py::test_list_tasks_excludes_other_project`, `test_service.py::test_relation_across_projects_refused` |
 | `list_tasks` filters and pagination | `test_tools.py::test_list_tasks_filters` (parametrised: `state[]`, `assignee=me`, `requirement`, `spec_version`, `claimable`, `flag`), `::test_list_tasks_cursor_pages` |
 | Import field mapping | `test_import_github.py::test_field_mapping` (recorded GraphQL fixture) |
-| Board column → state | `test_import_github.py::test_column_maps_to_state` (parametrised: the six columns, `in-client-review` included; an unknown column; an open issue in `done`) |
+| Board column → state | `test_import_github.py::test_column_maps_to_state` (parametrised: the six columns, `in-client-review` included; an unknown column; an open issue in `done`, whose `task_created.resolution` is `completed` when `done` is its only status) |
 | Import keeps history and kicore lead time | `test_import_github.py::test_history_bypasses_transition_table`, `::test_created_at_is_first_status_change`, `::test_task_created_first_despite_older_comment` |
 | Import re-runs | `test_import_github.py::test_rerun_writes_nothing_twice`, `::test_rerun_appends_new_comments_only` |
 | A number collision aborts the import | `test_import_github.py::test_number_collision_aborts_before_any_write` |
@@ -527,7 +529,7 @@ The concurrency tests need two real connections, so they are `TransactionTestCas
 - Server-side enforcement of stop labels
 - A per-project `in-client-review` toggle (D3)
 - Flags across specs (a proposal's `supersedes`): flags compare versions of one spec
-- Append-only triggers and DB grants on the event table: #26's storage design, with grants deferred to [ibuki-backend#14](https://github.com/weyucou/ibuki-backend/issues/14) as for `ProposalEvent`
+- Append-only enforcement on the event table: the `BEFORE UPDATE OR DELETE … FOR EACH ROW` trigger ships in pillar 8 child A ([ibuki-backend#69](https://github.com/weyucou/ibuki-backend/issues/69)); its SQLSTATE 42501 reaches Django as `ProgrammingError`. There is deliberately no `BEFORE TRUNCATE` trigger, because Django's `flush` truncates and this pillar's `TransactionTestCase`s rely on it. DB grants stay with [ibuki-backend#14](https://github.com/weyucou/ibuki-backend/issues/14) ([pillar 8 § Storage and immutability](08-event-log-flow-metrics.md#storage-and-immutability))
 
 ## Decisions
 
