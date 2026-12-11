@@ -98,8 +98,6 @@ ibuki v1 is done when one weyucou project (ibuki itself) runs end to end inside 
 | 7 | Task orchestration | Native issue-like tasks: lifecycle states, claim leases, comments, requirement coverage, GitHub import |
 | 8 | Event log + flow metrics | Append-only event store for every spec and task change; state projections; cycle/lead time and throughput |
 
-Pillar 7 has no design doc on `main` yet ([#28](https://github.com/weyucou/ibuki/pull/28) is open); its design research is tracked in [weyucou/research-playbook#92](https://github.com/weyucou/research-playbook/issues/92).
-
 The current issues that implement these pillars are tracked on the [Ibuki project board](https://github.com/orgs/weyucou/projects/12).
 
 Per-pillar design docs land under [`docs/pillars/`](docs/pillars/) as each pillar's design is locked:
@@ -107,6 +105,7 @@ Per-pillar design docs land under [`docs/pillars/`](docs/pillars/) as each pilla
 - Pillar 2 — [MCP server + tenant auth](docs/pillars/02-mcp-server-tenant-auth.md)
 - Pillar 4 — [Release management](docs/pillars/04-release-management.md)
 - Pillar 6 — [Agent consumption: role-chunked spec output](docs/agent-consumption.md)
+- Pillar 7 — [Task orchestration](docs/pillars/07-task-orchestration.md)
 - Pillar 8 — [Event log + flow metrics](docs/pillars/08-event-log-flow-metrics.md)
 
 ## Schema
