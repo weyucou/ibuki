@@ -85,6 +85,7 @@ class Project(models.Model):
 | `Task` ([pillar 7](07-task-orchestration.md#data-model)) | — | `(project, number)`. `number` is the per-project display handle, `<project>#<number>` |
 | `ProposalResponse` idempotency | `(tenant, client_request_id)` | unchanged: the key identifies a request, not data |
 | `requirements[].id` | — | resolved within the project. Several specs in one project may cite the same requirement; that is the traceability chain, so there is no DB constraint. The schema's within-payload `uniqueItems` stays the only uniqueness check |
+| `Event` ([pillar 8](08-event-log-flow-metrics.md#event-envelope)) | — | `(stream, stream_version)`: gapless per stream. `(tenant, idempotency_key)`: a key names one request across every tool; NULL keys never collide |
 
 `Spec` and `Proposal` keep their `tenant` FK: every existing query filters on it, and it leads the new `(tenant, project, name)` key. Each gains `project = FK(Project, on_delete=RESTRICT)`. `RESTRICT` blocks deleting a project that still has specs or proposals, yet lets a tenant delete cascade through, because the same cascade deletes the rows it guards; `PROTECT` would block that cascade. `Release.project` is `PROTECT` on purpose: a cut release is retained, so its project cannot be deleted under it ([pillar 4 → Immutability and retention](04-release-management.md#immutability-and-retention)).
 
@@ -101,6 +102,7 @@ Tenant stays token-derived, and no tool accepts a `tenant` argument. A v1 token 
 | `ibuki.respond`, `ibuki.lock`, `ibuki.get_release` | the `proposal_id` / `release_id` row |
 | `ibuki.get_spec` | by `spec_id`: the row. By `name`: requires `project` |
 | `ibuki.list_escalated`, `ibuki.check`, `ibuki.cut_release`, `ibuki.list_releases` | required `project` argument |
+| `ibuki.flow_metrics` ([pillar 8](08-event-log-flow-metrics.md#flow-metrics-tool)) | optional `project`, the one list-shaped exception. Omitted, the numbers cover every project in the token's tenant, as kicore's org-wide report does ([pillar 8 D2](08-event-log-flow-metrics.md#decisions)) |
 | `ibuki.list_projects` (new, read-only) | none. Lists the tenant's projects so an agent can discover their names |
 | `ibuki.create_task`, `ibuki.list_tasks` ([pillar 7](07-task-orchestration.md#mcp-tool-contracts)) | required `project` argument |
 | `ibuki.get_task` (pillar 7) | by `task_id`: the row. By `number`: requires `project` |
