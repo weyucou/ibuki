@@ -9,7 +9,7 @@ Sourced from [issue #25](https://github.com/weyucou/ibuki/issues/25), its workin
 | Item | State |
 |---|---|
 | Working answers 1–7, below | locked: the answer window closed 2026-12-04 22:00 UTC with no reply |
-| [Event envelope](#events-pillar-8-contract) | provisional: [#26](https://github.com/weyucou/ibuki/issues/26) locks it and wins on conflict (answer 5) |
+| [Event envelope](#events-pillar-8-contract) | locked in [pillar 8 § Event envelope](08-event-log-flow-metrics.md#event-envelope), which wins on conflict (answer 5) |
 | [D1](#decisions) — imported tasks may be unlinked | default stands unless a `**DECISION**` comment on #25 overrides it |
 | [D2](#decisions) — an agent's `done` is verified through GitHub REST | default stands, as D1 |
 | [D3](#decisions) — `in-client-review` is always available | default stands, as D1 |
@@ -176,7 +176,7 @@ Answer 2, with the research entry's fencing model.
 
 ## Events (pillar 8 contract)
 
-The envelope is provisional; #26 owns it (answer 5).
+The envelope below is the provisional draft. [Pillar 8 § Event envelope](08-event-log-flow-metrics.md#event-envelope) locks it and wins on conflict (answer 5).
 
 | Field | Type | Notes |
 |---|---|---|
@@ -198,7 +198,7 @@ One tool call writes at most one event. Unset optional fields are omitted from t
 
 | Type | Written by | Payload |
 |---|---|---|
-| `task_created` | `create_task`, import | `number`, `kind`, `title`, `body`, `state`, `spec_version` (`{spec_id, version}` \| null), `requirements`, `parent`, `labels`, `origin`; import adds `source_created_at` |
+| `task_created` | `create_task`, import | `number`, `kind`, `title`, `body`, `state`, `spec_version` (`{spec_id, version}` \| null), `requirements`, `parent`, `labels`, `origin`; import adds `source_created_at`, and `resolution` when `state` is `done` ([pillar 8 § Task events](08-event-log-flow-metrics.md#task-events)) |
 | `task_updated` | `update_task`, import (relations) | the changed fields only: `title`, `body`, `labels`, `parent`, `blocks_added`, `blocks_removed` |
 | `task_retargeted` | `retarget_task` | `from_spec_version`, `spec_version`, `requirements` |
 | `task_claimed` | `claim_task` | `epoch`, `expires_at` (null for a human), `previous_holder` (takeover only) |
@@ -210,7 +210,7 @@ One tool call writes at most one event. Unset optional fields are omitted from t
 
 **Task state is a projection.** Replay folds one stream in `stream_version` order:
 
-- `task_created` starts the row, always as `stream_version` 1. `task_updated` and `task_retargeted` overwrite the fields they name; `blocks_added` and `blocks_removed` edit `TaskRelation`.
+- `task_created` starts the row, always as `stream_version` 1. One in `done` also sets `resolution`. `task_updated` and `task_retargeted` overwrite the fields they name; `blocks_added` and `blocks_removed` edit `TaskRelation`.
 - `task_transitioned` sets `state`. Entering `done` sets `resolution` and `duplicate_of`; leaving it clears both. `pr_url` is set when present. Every `to` except `in-progress` clears the lease holder.
 - `task_claimed` sets the lease holder (the actor) and epoch. `task_released` and `lease_broken` clear the holder.
 - `task_commented` and `task_imported` change nothing but `version`.
@@ -459,7 +459,7 @@ The epic stays in `weyucou/ibuki`; seven children land in `weyucou/ibuki-backend
 |---|---|---|---|---|
 | A | [ibuki-backend#59](https://github.com/weyucou/ibuki-backend/issues/59) | `ApiToken.principal_kind` + `current_token()` | simple | — (pillar 4 child 4 also adds `current_token()`: the first to land adds it) |
 | B | [ibuki-backend#60](https://github.com/weyucou/ibuki-backend/issues/60) | `tasks` app scaffold: models, per-project numbering, isolation guard, read-only admin | medium | [ibuki-backend#51](https://github.com/weyucou/ibuki-backend/issues/51) |
-| C | [ibuki-backend#61](https://github.com/weyucou/ibuki-backend/issues/61) | Task events + inline projection: state machine, leases and fencing, idempotency, drift test | medium | B; #26's event-store child (not filed yet) |
+| C | [ibuki-backend#61](https://github.com/weyucou/ibuki-backend/issues/61) | Task events + inline projection: state machine, leases and fencing, idempotency, drift test | medium | B; [ibuki-backend#69](https://github.com/weyucou/ibuki-backend/issues/69) (#26's event store) |
 | D | [ibuki-backend#62](https://github.com/weyucou/ibuki-backend/issues/62) | MCP task tools: create, get, list, claim, renew, release, transition, comment, update, retarget | medium | A, C, [ibuki-backend#52](https://github.com/weyucou/ibuki-backend/issues/52) |
 | E | [ibuki-backend#63](https://github.com/weyucou/ibuki-backend/issues/63) | Coverage report, spec-change flags, `ibuki.task_coverage` | medium | C, D |
 | F | [ibuki-backend#64](https://github.com/weyucou/ibuki-backend/issues/64) | GitHub client, D2 merged-PR verifier, import command | medium | C |
