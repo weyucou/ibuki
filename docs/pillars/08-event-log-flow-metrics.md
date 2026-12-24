@@ -500,6 +500,7 @@ Per the [Logging Standard](https://github.com/weyucou/sops/blob/main/standards/l
 | `event.appended` | DEBUG | `event_id`, `type`, `stream`, `stream_version`, `actor_kind` |
 | `event.idempotent_replay` | INFO | `event_id`, `type`, `stream` |
 | `event.stream_conflict` | WARNING | `stream`, `stream_version`: a stale append, so a writer skipped its aggregate lock |
+| `event.duplicate_write_failed` | WARNING | `error`, `event_id`: a duplicate's write failed, and the call was answered from the stored event. `error` is the class name of the failure only, because Postgres quotes the key in the text of a unique violation |
 
 `event.appended` is DEBUG because each write's own INFO record (`proposal.responded`, `task.transitioned`, …) already says what happened.
 
